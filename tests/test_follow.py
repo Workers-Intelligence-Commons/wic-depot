@@ -1,8 +1,8 @@
 import pytest
 
-from wpt_depot import About, NewText, clone, follow, pull, snapshots
-from wpt_depot.errors import OtherFormat, UpstreamUnreachable
-from wpt_depot.schema import FORMAT
+from depot import About, NewText, clone, follow, pull, snapshots
+from depot.errors import OtherFormat, UpstreamUnreachable
+from depot.schema import FORMAT
 
 
 def admitted_texts(depot, me, label: str, count: int) -> list[str]:
@@ -35,7 +35,7 @@ def follower_of(serve, depot, tmp_path, name: str):
 
 def test_snapshots_and_their_bitmaps_travel_by_clone_and_pull_and_read_the_same_on_the_follower(
         make_depot, me, serve, tmp_path):
-    # a recipe names the server's snapshot: a clone must hold the very same row and sets, so it reads the same texts
+    # an order names the server's snapshot: a clone must hold the very same row and sets, so it reads the same texts
     upstream = make_depot("up")
     texts = admitted_texts(upstream, me, "upstream", 5)
     first = upstream.create_snapshot()

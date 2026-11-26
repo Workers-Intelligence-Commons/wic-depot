@@ -5,9 +5,9 @@ from compression import zstd
 
 import pyarrow.parquet as pq
 
-from wpt_depot import NewText, legacy
-from wpt_depot.legacy import Export, Legacy
-from wpt_depot.ids import export_key
+from depot import NewText, legacy
+from depot.legacy import Export, Legacy
+from depot.ids import export_key
 
 CONVERSATION = {"messages": [{"role": "user", "content": [{"type": "text", "text": "Hello?"}]},
                              {"role": "assistant", "content": [{"type": "text", "text": "Hello."}]}]}

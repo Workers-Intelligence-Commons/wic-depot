@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from wpt_depot import licenses
+from depot import licenses
 
 DOCUMENT = Path(__file__).parents[3] / "docs" / "licenses.md"
 

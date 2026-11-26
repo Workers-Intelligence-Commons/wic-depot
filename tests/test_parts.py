@@ -5,13 +5,13 @@ from pathlib import Path
 
 import pytest
 
-from wpt_store import open_store
+from dock import open_dock
 from wpt_corpus.shards import read_verified
 from wpt_tokenizer import END, Tokenizer
-from wpt_depot import About, NewText, clone, erasure, parts
-from wpt_depot.corpus import _Encoder, build
-from wpt_depot.follow import pull
-from wpt_depot.parts import FileText, Sizes, listed, parted, split
+from depot import About, NewText, clone, erasure, parts
+from corpus_build import _Encoder, build
+from depot.follow import pull
+from depot.parts import FileText, Sizes, listed, parted, split
 
 SMALL = Sizes(minimum=64, target=256, maximum=1024)  # parts of a few lines, so a test text of a few KB has many
 TOKENIZER = Tokenizer.train([b"the quick brown fox jumps over the lazy dog\n"] * 4, vocab_size=560)
@@ -86,7 +86,7 @@ def test_a_text_bigger_than_a_part_is_added_from_a_file_read_shown_and_built_int
     assert depot.passage(one, len(text) + 10, 5000)["text"] == ""
     depot.decide("admitted", "true", me)
     snapshot = depot.create_snapshot()
-    store = open_store((tmp_path / "store").as_uri())
+    store = open_dock((tmp_path / "store").as_uri())
     vocabulary = {"sha256": hashlib.sha256(TOKENIZER.to_bytes()).hexdigest(), "size": TOKENIZER.vocab_size}
 
     record = build(depot, snapshot["id"], {"vocabulary": vocabulary}, store, TOKENIZER, log=lambda *_: None)

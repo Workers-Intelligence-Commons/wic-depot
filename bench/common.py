@@ -1,4 +1,4 @@
-"""What every benchmark of packages/wpt-depot/bench shares: the synthetic
+"""What every benchmark of packages/depot/bench shares: the synthetic
 depot it measures, the timing of one operation warm and cold, and the
 report.
 
@@ -39,7 +39,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from wpt_depot import About, Declaration, Depot, NewText
+from depot import About, Declaration, Depot, NewText
 
 DEFAULT_ROOT = Path("/tmp/claude-1000/wpt-bench")
 GENERATOR = 1  # bump when the synthetic depot changes, so a kept base is made again
@@ -232,9 +232,9 @@ def fresh_copy(folder: Path) -> Path:
 def brought_up(work: Path) -> float | None:
     """The work copy brought up to the code's format when its base is of an older one (a base made by older code,
     kept): the seconds the upgrade took, None when it was of the code's format already."""
-    from wpt_depot import upgrade
-    from wpt_depot.depot import format_of
-    from wpt_depot.schema import FORMAT
+    from depot import upgrade
+    from depot.depot import format_of
+    from depot.schema import FORMAT
     if format_of(str(work)) == FORMAT:
         return None
     start = time.perf_counter()

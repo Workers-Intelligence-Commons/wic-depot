@@ -1,5 +1,5 @@
 """scripts/source_credits.py: the rule of each family on rows shaped as the depot's own, and a run over a depot that
-writes the input files of `wpt depot credits-file` and goes on after a stop."""
+writes the input files of `depot credits-file` and goes on after a stop."""
 
 import importlib.util
 import json
@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from wpt_depot import NewText, crediting
+from depot import NewText, crediting
 
 SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "source_credits.py"
 

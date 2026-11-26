@@ -2,9 +2,9 @@ import json
 
 import pytest
 
-from wpt_depot import NewText, api, pieces
-from wpt_depot.errors import NotFound
-from wpt_depot.schema import LONG
+from depot import NewText, api, pieces
+from depot.errors import NotFound
+from depot.schema import LONG
 
 
 def admitted(depot, me, *texts):

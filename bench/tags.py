@@ -6,13 +6,13 @@ a tag, then removing it) and a change of 1,000 texts' tags through the
 credits write (Depot.edit_credits_many), a snapshot's first page of texts
 with their tags as of it (Depot.snapshot_texts) and the walk of a build's
 first 20,000 entries with the snapshot's order made
-(wpt_depot.order); and what one change of tags
+(depot.order); and what one change of tags
 writes per text, adding one tag to TAGGED texts outside the timings, by
 retag and by the credits write: rows, bytes of the file and of the change
 file a backup sends, seconds. It prints a Markdown report, and writes it to
 --out when given.
 
-    uv run python packages/wpt-depot/bench/tags.py --large --root .bench-depots --runs 5
+    uv run python packages/depot/bench/tags.py --large --root .bench-depots --runs 5
 """
 
 import argparse
@@ -28,8 +28,8 @@ import common  # noqa: E402
 from common import ME, Bench, say  # noqa: E402
 from daily import PROJECTED, Picker, change_file_bytes, table_rows, used_bytes  # noqa: E402
 
-from wpt_depot import order  # noqa: E402
-from wpt_depot.filters import Filter  # noqa: E402
+from depot import order  # noqa: E402
+from depot.filters import Filter  # noqa: E402
 
 TAGGED = 10_000  # texts given one tag by each measure of what a change of tags writes per text
 WALKED = 20_000  # entries of a build's walk timed
@@ -153,7 +153,7 @@ def main():
         measure(bench, layout)
     finally:
         bench.close()
-    header = [f"- Command: `uv run python packages/wpt-depot/bench/tags.py --texts {texts} --root {args.root} "
+    header = [f"- Command: `uv run python packages/depot/bench/tags.py --texts {texts} --root {args.root} "
               f"--runs {args.runs}`",
               f"- Machine: {common.machine()}",
               f"- Depot: {texts:,} synthetic texts, {work.stat().st_size / (1 << 20):,.0f} MiB; "

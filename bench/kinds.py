@@ -7,7 +7,7 @@ estimate, and what retagging writes per text (rows, bytes of the file and of
 the change file, seconds), measured adding one tag to TAGGED texts outside
 the timings. It prints a Markdown report, and writes it to --out when given.
 
-    uv run python packages/wpt-depot/bench/kinds.py --texts 200000 --root .bench-depots --runs 5
+    uv run python packages/depot/bench/kinds.py --texts 200000 --root .bench-depots --runs 5
 """
 
 import argparse
@@ -21,8 +21,8 @@ import common  # noqa: E402
 from common import ME, Bench, say  # noqa: E402
 from daily import PROJECTED, Picker, change_file_bytes, table_rows, used_bytes  # noqa: E402
 
-from wpt_depot import counts  # noqa: E402
-from wpt_depot.filters import STATUSES, Filter  # noqa: E402
+from depot import counts  # noqa: E402
+from depot.filters import STATUSES, Filter  # noqa: E402
 
 TAGGED = 10_000  # texts retagged by the measure of what a retag writes per text
 
@@ -115,7 +115,7 @@ def main():
         measure(bench, layout)
     finally:
         bench.close()
-    header = [f"- Command: `uv run python packages/wpt-depot/bench/kinds.py --texts {texts} --root {args.root} "
+    header = [f"- Command: `uv run python packages/depot/bench/kinds.py --texts {texts} --root {args.root} "
               f"--runs {args.runs}`",
               f"- Machine: {common.machine()}",
               f"- Depot: {texts:,} synthetic texts, {work.stat().st_size / (1 << 20):,.0f} MiB; "

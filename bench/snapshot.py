@@ -7,7 +7,7 @@ made while a snapshot is being made in another thread, against the same
 decision alone, the two measured in turn. Each figure is projected to PROJECTED texts where it grows
 with them. It prints a Markdown report, and writes it to --out when given.
 
-    uv run python packages/wpt-depot/bench/snapshot.py --texts 200000 --root .bench-depots --runs 5
+    uv run python packages/depot/bench/snapshot.py --texts 200000 --root .bench-depots --runs 5
 """
 
 import argparse
@@ -22,7 +22,7 @@ import common  # noqa: E402
 from common import ME, Bench, say  # noqa: E402
 from daily import PROJECTED, Picker  # noqa: E402
 
-from wpt_depot import Depot, snapshots  # noqa: E402
+from depot import Depot, snapshots  # noqa: E402
 
 READ = 20_000  # texts read in order by the read measure
 
@@ -181,7 +181,7 @@ def main():
         measure(bench, layout)
     finally:
         bench.close()
-    header = [f"- Command: `uv run python packages/wpt-depot/bench/snapshot.py --texts {texts} --root {args.root} "
+    header = [f"- Command: `uv run python packages/depot/bench/snapshot.py --texts {texts} --root {args.root} "
               f"--runs {args.runs}`",
               f"- Machine: {common.machine()}",
               f"- Depot: {texts:,} synthetic texts, {work.stat().st_size / (1 << 20):,.0f} MiB; "

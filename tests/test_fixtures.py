@@ -1,5 +1,5 @@
 """The checked-in fixture depots (tests/fixtures, README.md there) hold every case the upgrade and the legacy API's
-tests read from them. Read with plain SQL on a read-only connection, never through wpt_depot, so the check stays
+tests read from them. Read with plain SQL on a read-only connection, never through depot, so the check stays
 the same whatever format the code is at."""
 
 import json
@@ -75,7 +75,7 @@ def test_tokenizer_recipes_a_vocabulary_and_erasures_one_carried_out(fixture):
     assert len(erasures) == 2 and sum(found not in (None, "[]") for (found,) in erasures) == 1
 
 
-def test_each_store_holds_corpora_of_two_revisions_of_ds_two(fixture):
+def test_each_dock_holds_corpora_of_two_revisions_of_ds_two(fixture):
     form, con = fixture
     folders = sorted((FIXTURES / f"format-{form}-store" / "corpora").iterdir())
     assert [folder.name.rsplit("-", 1)[0] for folder in folders] == ["ds-two", "ds-two"]

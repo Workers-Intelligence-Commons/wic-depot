@@ -5,10 +5,10 @@ twice as large; one that reads a listing's window, an index range or the rows of
 
 import apsw
 
-from wpt_depot import NewText, follow, sizes
-from wpt_depot import depot as depots
-from wpt_depot.legacy import Export, Legacy
-from wpt_depot.filters import Filter
+from depot import NewText, follow, sizes
+from depot import depot as depots
+from depot.legacy import Export, Legacy
+from depot.filters import Filter
 
 BOUND = 50  # the window, the count step and SORTED of both depots: far below the texts of each
 SOME = 60  # texts of the decision on them, the same in both depots: more than BOUND

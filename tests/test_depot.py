@@ -7,16 +7,16 @@ from pathlib import Path
 
 import pytest
 
-from wpt_depot import About, Declaration, Depot, Needle, NewText, clone, pull
-from wpt_depot import depot as depots
-from wpt_depot import counts, crediting, erasure, follow, policy, quotes, scoring
-from wpt_depot.errors import (BadContent, BadQuery, BelongsToUpstream, NoDepotSetting, NotFound,
+from depot import About, Declaration, Depot, Needle, NewText, clone, pull
+from depot import depot as depots
+from depot import counts, crediting, erasure, follow, policy, quotes, scoring
+from depot.errors import (BadContent, BadQuery, BelongsToUpstream, NoDepotSetting, NotFound,
                               Refused, TimeLimitReached, UpstreamUnreachable)
-from wpt_depot.depot import BELONGS_TO_UPSTREAM, NO_ALLOWED_LICENSE
-from wpt_depot.filters import Filter
-from wpt_depot.legacy import Legacy
-from wpt_depot.schema import FORMAT, KEYS
-from wpt_depot.settings import depot_address
+from depot.depot import BELONGS_TO_UPSTREAM, NO_ALLOWED_LICENSE
+from depot.filters import Filter
+from depot.legacy import Legacy
+from depot.schema import FORMAT, KEYS
+from depot.settings import depot_address
 
 from .conftest import sizes_apart, tags_apart
 
@@ -51,7 +51,7 @@ def texts_of(depot, table) -> list[dict]:
 
 def files_holding(address, passage: str) -> list[Path]:
     """The depot's file and its WAL, those whose bytes hold passage: what an erasure must leave none of (its
-    change files wait for the next backup, which sends them away, wpt_depot.backup)."""
+    change files wait for the next backup, which sends them away, depot.backup)."""
     path = Path(address)
     return [one for one in (path, path.with_name(path.name + "-wal"))
             if one.is_file() and passage.encode() in one.read_bytes()]
@@ -195,7 +195,7 @@ def test_sql_reads_and_refuses_anything_else(make_depot, me):
 
 
 def test_the_depot_s_queries_read_only_its_file_and_change_nothing(make_depot, me, tmp_path):
-    # a person's query (wpt depot sql, and the web routes that take a query or a condition) may only read the depot
+    # a person's query (depot sql, and the web routes that take a query or a condition) may only read the depot
     depot = make_depot()
     depot.add([plain("one")], me)
     outside = tmp_path / "outside.sqlite"
@@ -343,11 +343,11 @@ def test_the_place_a_passage_left_is_recorded_exactly_when_it_also_appears_earli
         assert (one["before"], one["after"], one["erased"]) == ("id , then id ", " here", 2)
 
 
-def test_the_depot_address_comes_from_wpt_depot(tmp_path):
+def test_the_depot_address_comes_from_depot(tmp_path):
     env = tmp_path / ".env"
-    env.write_text("WPT_DEPOT=/from/file\n", encoding="utf-8")
+    env.write_text("DEPOT=/from/file\n", encoding="utf-8")
 
-    assert depot_address({"WPT_DEPOT": "/from/environment"}, env) == "/from/environment"
+    assert depot_address({"DEPOT": "/from/environment"}, env) == "/from/environment"
     assert depot_address({}, env) == "/from/file"
     with pytest.raises(NoDepotSetting):
         depot_address({}, tmp_path / "absent")
@@ -664,7 +664,7 @@ def test_several_erasure_requests_are_decided_together_only_when_each_can_be(mak
 def statuses_everywhere(depot, text) -> set[str]:
     """The text's status as its page, a search's row and a search's filter by status say it: one value when
     the policy and its SQL form agree."""
-    from wpt_depot.filters import Filter, condition
+    from depot.filters import Filter, condition
     by_filter = [status for status in ("under review", "admitted", "refused")
                  if depot.search(condition(Filter(ids=(text,), statuses=(status,))))["rows"]]
     return {depot.show(text)["status"], depot.search(f"id = '{text}'")["rows"][0]["status"], *by_filter}
@@ -1725,8 +1725,8 @@ def test_a_refusal_takes_its_reason_afterwards_from_the_person_who_made_it_and_a
 def test_an_operation_on_a_filter_read_at_a_change_leaves_out_the_texts_changed_since_and_says_how_many(
         make_depot, me):
     # what a page showed at a change is what a bulk action takes: never a text changed or added after it
-    from wpt_depot.depot import CHANGED_SINCE
-    from wpt_depot.filters import Filter
+    from depot.depot import CHANGED_SINCE
+    from depot.filters import Filter
     depot = make_depot()
     first, edited, unticked = depot.add([plain("one", "x"), plain("two", "x"), plain("three", "x")], me)
     read_at = depot.change()
@@ -1748,7 +1748,7 @@ def test_a_page_and_a_count_step_of_a_decision_read_its_rows_when_few_and_test_e
     # the live depot holds hundreds of millions of decision rows: a page or a count step of a decision reads only its
     # rows, in order, never every text, and one of a decision on many texts tests each text it reads instead of
     # reading the whole decision at each page and each step
-    from wpt_depot.filters import Filter
+    from depot.filters import Filter
     depot = make_depot()
     texts = depot.add([plain(str(n)) for n in range(12)], me)
     decision = depot.decide("admitted", texts[8:] + texts[2:4], me)[0]
@@ -1809,7 +1809,7 @@ def test_a_page_by_length_reads_the_length_index_past_sorted_matches_and_their_l
         make_depot, me, monkeypatch):
     # the strip of the biggest texts reads every admitted text of the public depot, 22 million, by length: a page must
     # read its own rows from the index texts_length, never sort every match, and keep every other part of the filter
-    from wpt_depot.filters import Filter
+    from depot.filters import Filter
     depot = make_depot()
     lengths = [5, 30, 12, 30, 1, 44, 7, 30, 19, 2, 44, 8]
     ids = depot.add([plain("x" * n, *(("big",) if n > 10 else ())) for n in lengths], me)
@@ -1864,7 +1864,7 @@ def test_a_page_by_length_reads_the_length_index_past_sorted_matches_and_their_l
     page = depot.search(Filter(), limit=2, order="length", descending=True)
     plans = [one[3] for one in depot.db.reader().execute(
         "EXPLAIN QUERY PLAN SELECT 1 FROM texts_revisions t INDEXED BY texts_length WHERE t.latest AND "
-        "t.status = 'admitted' AND (t.content_length, " + __import__("wpt_depot").ids.order_sql("t.id") + ") < (?, ?) "
+        "t.status = 'admitted' AND (t.content_length, " + __import__("depot").ids.order_sql("t.id") + ") < (?, ?) "
         "ORDER BY t.content_length DESC", (30, page["next"][1]))]
     assert any("texts_length (status=? AND" in one for one in plans), plans
     assert not any("TEMP B-TREE" in one for one in plans), plans
@@ -1890,7 +1890,7 @@ def kept_vocabulary(depot, name: str, merges: bytes, texts: list[str]) -> str:
 def test_the_depot_writes_no_tokenizer_recipe_and_a_pull_brings_the_upstream_s_kept_ones(
         serve, make_depot, me, tmp_path):
     # the tables of the tokenizer recipes and vocabularies a depot trained stay, unwritten by any operation; what an
-    # upstream kept travels to its clones, which read it as it is (wpt_depot.legacy)
+    # upstream kept travels to its clones, which read it as it is (depot.legacy)
     upstream = make_depot()
     [text] = upstream.add([plain("one", "en")], me)
     recipe = kept_vocabulary(upstream, "kept", b"first", [text])
@@ -1975,7 +1975,7 @@ def test_a_person_s_reason_cannot_pass_for_the_depot_s_own_put_back(make_depot, 
 
 
 def test_a_filter_finds_texts_on_a_decision_and_by_whole_words(make_depot, me):
-    from wpt_depot.filters import Filter, condition
+    from depot.filters import Filter, condition
     depot = make_depot()
     river, drivers, other = depot.add([NewText(text="by the river bank", licenses=("CC0-1.0",), title="Rivers"),
                                        NewText(text="the drivers", licenses=("CC0-1.0",), title="Drivers"),

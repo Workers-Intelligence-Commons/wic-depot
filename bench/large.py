@@ -1,5 +1,5 @@
 """A depot of format 12 far bigger than the memory the upgrade to format 13
-gets, laid out as a depot that lived is: the faithful test of `wpt depot
+gets, laid out as a depot that lived is: the faithful test of `depot
 upgrade --check` and `--yes` where random reads cost what they cost on a
 disk (bench/upgrade.py measures them on a depot the page cache holds whole).
 
@@ -25,7 +25,7 @@ code of format 12 laid them out:
   an open library open-a (30%, a tenth of them left it); the dataset ds-both
   over wic-1 then wic-2, ds-one over wic-1 alone and ds-open over open-a.
 
-    uv run python packages/wpt-depot/bench/large.py --texts 2500000 --out .bench-depots/large/base.sqlite
+    uv run python packages/depot/bench/large.py --texts 2500000 --out .bench-depots/large/base.sqlite
 
 Run it outside any memory limit: it holds a few arrays of every text in
 memory and gives SQLite a page cache of 4 GB. Then measure the check and
@@ -34,8 +34,8 @@ the page cache (`dd if=COPY iflag=nocache count=0`, or posix_fadvise) and a
 memory limit far below the file, the temporary folder on the same disk:
 
     cp .bench-depots/large/base.sqlite .bench-depots/large/work.sqlite
-    WPT_DEPOT=.bench-depots/large/work.sqlite SQLITE_TMPDIR=.bench-depots/tmp \\
-      systemd-run --user --scope -p MemoryMax=1500M -p MemorySwapMax=0 uv run wpt depot upgrade --yes
+    DEPOT=.bench-depots/large/work.sqlite SQLITE_TMPDIR=.bench-depots/tmp \\
+      systemd-run --user --scope -p MemoryMax=1500M -p MemorySwapMax=0 uv run depot upgrade --yes
 
 With --format 11 the depot is taken back to format 11 at the end
 (bench/upgrade.py's older), its conversations' parts holding JSON whose
@@ -60,8 +60,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from upgrade import older  # noqa: E402
 
-from wpt_depot import ids
-from wpt_depot.parts import pack
+from depot import ids
+from depot.parts import pack
 
 FIXTURE = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "format-12.sqlite"
 OWNER = "fixture"

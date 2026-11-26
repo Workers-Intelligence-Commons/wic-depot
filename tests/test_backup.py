@@ -2,13 +2,13 @@ from pathlib import Path
 
 import apsw
 import pytest
-from wpt_store import open_store
+from dock import open_dock
 
-from wpt_depot import Depot, NewText, backup, restore
-from wpt_depot.database import PENDING
-from wpt_depot.errors import BackupRefused, DepotExists
-from wpt_depot.filters import Filter
-from wpt_depot.schema import KEYS
+from depot import Depot, NewText, backup, restore
+from depot.database import PENDING
+from depot.errors import BackupRefused, DepotExists
+from depot.filters import Filter
+from depot.schema import KEYS
 
 READ = "SELECT id, revision, text, decisions FROM texts ORDER BY id"
 
@@ -30,7 +30,7 @@ def table_rows(path) -> dict[str, list[tuple]]:
 
 @pytest.fixture
 def store(tmp_path):
-    return open_store((tmp_path / "store").as_uri())
+    return open_dock((tmp_path / "store").as_uri())
 
 
 def test_a_restore_holds_every_row_the_depot_held_after_a_full_copy_and_its_changes(make_depot, me, tmp_path,

@@ -7,14 +7,14 @@ from pathlib import Path
 import apsw
 import pytest
 
-from wpt_depot.filters import Filter
-from wpt_depot import About, Depot, NewText, clone, ids, upgrade
-from wpt_depot.errors import DepotExists, HalfUpgraded, OtherFormat, Refused
-from wpt_depot.filters import KEY_INDEXES
-from wpt_depot.delta import DeltaFolder
-from wpt_depot.legacy import Legacy
-from wpt_depot.database import FULL_COPY_NEXT
-from wpt_depot.schema import FORMAT, KEYS, SIZES, VIEWS, tags_at
+from depot.filters import Filter
+from depot import About, Depot, NewText, clone, ids, upgrade
+from depot.errors import DepotExists, HalfUpgraded, OtherFormat, Refused
+from depot.filters import KEY_INDEXES
+from depot.delta import DeltaFolder
+from depot.legacy import Legacy
+from depot.database import FULL_COPY_NEXT
+from depot.schema import FORMAT, KEYS, SIZES, VIEWS, tags_at
 
 from .conftest import TAGS_ON_REVISIONS
 
@@ -181,7 +181,7 @@ def test_a_folder_of_an_older_format_is_refused_with_the_command_that_upgrades_i
         with pytest.raises(OtherFormat) as refused:
             way_in(str(folder))
         assert str(refused.value) == (f"{folder} is a depot of format 3, older than the format {FORMAT} this wpt "
-                                      f"reads: run `wpt depot upgrade` to bring it up to format {FORMAT}")
+                                      f"reads: run `depot upgrade` to bring it up to format {FORMAT}")
     assert DeltaFolder(folder).format() == 3
 
 
@@ -481,7 +481,7 @@ def test_an_upgrade_to_format_6_cut_short_marks_the_depot_and_goes_on_when_run_a
         with pytest.raises(OSError):
             upgrade.upgrade(depot.address, log=lambda line: None)
     for way_in in (Depot.view, Depot.open):  # at format 6 half-way, so older than this code's too
-        with pytest.raises((HalfUpgraded, OtherFormat), match="wpt depot upgrade"):
+        with pytest.raises((HalfUpgraded, OtherFormat), match="depot upgrade"):
             way_in(depot.address)
     assert upgrade._recount_6 is real
     said = []
@@ -515,7 +515,7 @@ def test_an_upgrade_to_format_7_writes_every_export_key_goes_on_from_its_last_ba
         patch.setattr(ids, "export_key", stops_in_the_second_batch_of_memberships)
         with pytest.raises(OSError):
             upgrade.upgrade(depot.address, log=lambda line: None)
-    with pytest.raises((HalfUpgraded, OtherFormat), match="wpt depot upgrade"):
+    with pytest.raises((HalfUpgraded, OtherFormat), match="depot upgrade"):
         Depot.open(depot.address)
     said = []
 
@@ -550,7 +550,7 @@ def test_an_upgrade_to_format_8_stopped_while_it_builds_the_decision_index_build
         with pytest.raises(apsw.SQLError):
             upgrade.upgrade(depot.address, log=lambda line: None)
     for way_in in (Depot.view, Depot.open):  # at format 8 half-way, so older than this code's too
-        with pytest.raises((HalfUpgraded, OtherFormat), match="wpt depot upgrade"):
+        with pytest.raises((HalfUpgraded, OtherFormat), match="depot upgrade"):
             way_in(depot.address)
     said = []
 
@@ -589,7 +589,7 @@ def test_an_upgrade_to_format_9_fills_what_libraries_hold_exactly_and_goes_on_af
         patch.setattr(upgrade, "_merged_9", stops_after_its_first_sums)
         with pytest.raises(OSError):
             upgrade.upgrade(depot.address, log=lambda line: None)
-    with pytest.raises((HalfUpgraded, OtherFormat), match="wpt depot upgrade"):
+    with pytest.raises((HalfUpgraded, OtherFormat), match="depot upgrade"):
         Depot.open(depot.address)
     reader = apsw.Connection(f"file:{Path(depot.address).as_posix()}?mode=ro",
                              flags=apsw.SQLITE_OPEN_READONLY | apsw.SQLITE_OPEN_URI)
@@ -696,7 +696,7 @@ def test_an_upgrade_to_format_10_lists_and_counts_what_the_writes_keep_and_goes_
         patch.setattr(upgrade, "SAY_EVERY", 0)
         with pytest.raises(OSError):
             upgrade.upgrade(depot.address, log=stops_after_its_first_batch)
-    with pytest.raises((HalfUpgraded, OtherFormat), match="wpt depot upgrade"):
+    with pytest.raises((HalfUpgraded, OtherFormat), match="depot upgrade"):
         Depot.open(depot.address)
     said.clear()
 
@@ -729,7 +729,7 @@ def test_an_upgrade_to_format_11_stopped_while_it_builds_the_long_content_index_
         with pytest.raises(apsw.SQLError):
             upgrade.upgrade(depot.address, log=lambda line: None)
     for way_in in (Depot.view, Depot.open):
-        with pytest.raises((HalfUpgraded, OtherFormat), match="wpt depot upgrade"):
+        with pytest.raises((HalfUpgraded, OtherFormat), match="depot upgrade"):
             way_in(depot.address)
     said = []
 
@@ -780,7 +780,7 @@ def test_an_upgrade_to_format_12_gives_every_text_a_kind_goes_on_after_a_stop_an
         with pytest.raises(OSError):
             upgrade.upgrade(depot.address, log=stops_after_its_first_batch)
     for way_in in (Depot.view, Depot.open):
-        with pytest.raises((HalfUpgraded, OtherFormat), match="wpt depot upgrade"):
+        with pytest.raises((HalfUpgraded, OtherFormat), match="depot upgrade"):
             way_in(depot.address)
     said.clear()
 
@@ -842,7 +842,7 @@ def test_an_upgrade_to_format_13_makes_the_snapshot_tables_and_counts_and_goes_o
         with pytest.raises(apsw.SQLError):
             upgrade.upgrade(depot.address, log=lambda line: None)
     for way_in in (Depot.view, Depot.open):
-        with pytest.raises((HalfUpgraded, OtherFormat), match="wpt depot upgrade"):
+        with pytest.raises((HalfUpgraded, OtherFormat), match="depot upgrade"):
             way_in(depot.address)
     assert not upgraded_tables(depot.address)  # the stage's one transaction rolled back whole
     said = []
@@ -889,7 +889,7 @@ def test_an_upgrade_to_format_14_builds_the_length_index_and_builds_it_again_aft
         with pytest.raises(apsw.SQLError):
             upgrade.upgrade(depot.address, log=lambda line: None)
     for way_in in (Depot.view, Depot.open):
-        with pytest.raises((HalfUpgraded, OtherFormat), match="wpt depot upgrade"):
+        with pytest.raises((HalfUpgraded, OtherFormat), match="depot upgrade"):
             way_in(depot.address)
     said = []
 

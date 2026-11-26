@@ -8,10 +8,10 @@ import pyarrow as pa
 import pytest
 from deltalake import write_deltalake
 
-from wpt_depot import About, Declaration, Depot, follow, format3, kinds, titles
-from wpt_depot.delta import STEPS, DeltaFolder
-from wpt_depot.ids import export_key
-from wpt_depot.legacy import Legacy
+from depot import About, Declaration, Depot, follow, format3, kinds, titles
+from depot.delta import STEPS, DeltaFolder
+from depot.ids import export_key
+from depot.legacy import Legacy
 
 ME = Declaration("Ada Lovelace", "ada@example.org", True)
 # the revisions of texts whose kind, length and bytes (schema.SIZES) are not those of the content version they read,
@@ -67,7 +67,7 @@ TAGS_ON_REVISIONS = ("UPDATE texts_revisions SET tags = (SELECT json_group_array
 class LegacyRows:
     """Writes the rows of the legacy tables (schema.LEGACY) that no code
     writes any more into a depot of the code's format, as an older format
-    left them, for the frozen reader of those tables (wpt_depot.legacy),
+    left them, for the frozen reader of those tables (depot.legacy),
     which reads the tags of a text from its revisions, as those formats
     kept them: each write gives every revision the tags its text had while
     it was the current one (TAGS_ON_REVISIONS)."""
@@ -234,7 +234,7 @@ def figures_at():
 @pytest.fixture
 def serve():
     """serve(depot): the web address of a server answering the follow routes
-    over the depot, as the web app's do (wpt_depot.follow), stopped after
+    over the depot, as the web app's do (depot.follow), stopped after
     the test."""
     servers = []
 
@@ -365,7 +365,7 @@ def format_2_rows(folder: str, upstream: str | None) -> dict[str, list[dict]]:
 @pytest.fixture
 def make_legacy(tmp_path):
     """make_legacy(format, upstream=None): the folder of a depot of that format (0 to 3), its Delta Lake tables
-    written as format 2 laid them out and brought to the format asked through the steps of wpt_depot.delta
+    written as format 2 laid them out and brought to the format asked through the steps of depot.delta
     (from 2 to 3) or as the older formats laid them out (below 2)."""
     def make(reached: int = 3, upstream: str | None = None) -> Path:
         folder = tmp_path / f"old-{reached}"

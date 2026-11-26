@@ -8,9 +8,9 @@ from pathlib import Path
 import apsw
 import pytest
 
-import wpt_depot
-from wpt_depot import About, Depot, NewText, clone, ids, pull, snapshots
-from wpt_depot.errors import NotFound, Refused
+import depot as depot_package
+from depot import About, Depot, NewText, clone, ids, pull, snapshots
+from depot.errors import NotFound, Refused
 
 CONVERSATION = {"messages": [{"role": "user", "content": [{"type": "text", "text": "Hello?"}]},
                              {"role": "assistant", "content": [{"type": "text", "text": "Hello there."}]}]}
@@ -146,7 +146,7 @@ def test_the_digest_is_the_sha256_of_the_numbers_sorted_as_the_module_says(make_
 
 
 def test_a_snapshot_reads_its_texts_at_their_revisions_then_whatever_changes_after(make_depot, me):
-    # a recipe names a snapshot so that a build next year reads what it read today: an edit, a retag or a refusal
+    # an order names a snapshot so that a build next year reads what it read today: an edit, a retag or a refusal
     # after it changes nothing it reads, and an erasure of a whole text is skipped and counted
     depot = make_depot()
     texts = mixed(depot, me)
@@ -297,7 +297,7 @@ def test_a_snapshot_s_numbers_are_checked_and_the_counts_must_hold_what_was_read
 
 
 def test_no_write_changes_a_snapshot_once_written(make_depot, me):
-    # a recipe and a trained model name a snapshot for good: nothing may change its row or its sets afterwards
+    # an order and a trained model name a snapshot for good: nothing may change its row or its sets afterwards
     depot = make_depot()
     texts = mixed(depot, me)
     made = depot.create_snapshot()
@@ -322,7 +322,7 @@ def test_no_write_changes_a_snapshot_once_written(make_depot, me):
 
     assert stored() == before
     # and no code of the depot holds a statement that would
-    source = Path(wpt_depot.__file__).parent
+    source = Path(depot_package.__file__).parent
     changing = re.compile(r"(UPDATE|DELETE\s+FROM|REPLACE\s+INTO|INSERT\s+OR\s+REPLACE\s+INTO)\s+snapshot", re.I)
     assert [path.name for path in source.glob("*.py") if changing.search(path.read_text(encoding="utf-8"))] == []
 
@@ -349,7 +349,7 @@ def test_a_snapshot_read_by_length_gives_each_text_at_its_revision_then_longest_
     # the strip of a whole snapshot shows what it holds, the texts that take the most room first: a text changed or
     # refused after it is read and placed as the snapshot holds it, one an erasure removed is left out, and the order
     # read from its file pages the same as the one just built
-    from wpt_depot import sizes
+    from depot import sizes
     depot = make_depot()
     lengths = [5, 30, 12, 30, 1, 44, 7]
     texts = depot.add([NewText(text=f"{n:02d}" + "x" * (n - 2) if n > 2 else "x" * n, licenses=("CC0-1.0",))

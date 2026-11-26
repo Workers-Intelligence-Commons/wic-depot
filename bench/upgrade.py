@@ -1,4 +1,4 @@
-"""The upgrade the server runs (`wpt depot upgrade --yes`, formats 11 to 13
+"""The upgrade the server runs (`depot upgrade --yes`, formats 11 to 13
 in one run) on a synthetic depot (bench/common.py): the check
 (upgrade.check) and then the upgrade, each started cold, the time of each
 step and stage, the rates the check takes for what it does not read itself
@@ -21,7 +21,7 @@ libraries hold of the kinds other than plain. One run each: an upgrade
 writes the copy, so it cannot run again on it. The copy is deleted at the
 end.
 
-    uv run python packages/wpt-depot/bench/upgrade.py --large --root .bench-depots
+    uv run python packages/depot/bench/upgrade.py --large --root .bench-depots
 """
 
 import argparse
@@ -38,7 +38,7 @@ import common  # noqa: E402
 from common import say  # noqa: E402
 from daily import PROJECTED  # noqa: E402
 
-from wpt_depot import conversion, upgrade  # noqa: E402
+from depot import conversion, upgrade  # noqa: E402
 
 
 def older(path: Path):
@@ -148,7 +148,7 @@ def main():
                 say(f"  | {line}")
             common.drop_cache(work)
             start = time.perf_counter()
-            # as `wpt depot upgrade --yes`: the upgrade writes the snapshots the check measured
+            # as `depot upgrade --yes`: the upgrade writes the snapshots the check measured
             upgrade.upgrade(str(work), log=lambda line: say(f"  {line}"), checked=checked)[0].db.close()
         finally:
             undo()
@@ -198,7 +198,7 @@ def main():
                 f"| WAL at its largest, as the check says | {checked.cost['wal'] / 1e6:,.1f} MB | |"]
     text = "\n".join([
         f"### Upgrade 11 to 13, {texts:,} texts", "",
-        "- Command: `uv run python packages/wpt-depot/bench/upgrade.py "
+        "- Command: `uv run python packages/depot/bench/upgrade.py "
         + ("--large" if args.large else f"--texts {texts}") + f" --root {args.root}`",
         f"- Machine: {common.machine()}",
         f"- Depot: {texts:,} synthetic texts, {size / (1 << 20):,.0f} MiB, {contents:,} content rows; "

@@ -2,8 +2,8 @@ import json
 
 import pytest
 
-from wpt_depot import NewText
-from wpt_depot.measures import RUNNING, SYMBOLS, Measure, Walked, measured, score_lines
+from depot import NewText
+from depot.measures import RUNNING, SYMBOLS, Measure, Walked, measured, score_lines
 
 PROSE = "The river rises in the hills and runs north to the sea."
 TABLE = "| Population | 14 (2011) [image: Edit this on Wikidata] |\n|---|---|\n| Country | Lithuania |"
@@ -34,7 +34,7 @@ def test_a_text_fed_in_parts_cut_inside_its_lines_measures_as_it_does_whole():
 
 def test_the_lines_of_a_depot_s_texts_are_a_scores_change_it_records_and_items_are_left_out(make_depot, me,
                                                                                           monkeypatch):
-    monkeypatch.setattr("wpt_depot.measures.BATCH", 2)  # several batches
+    monkeypatch.setattr("depot.measures.BATCH", 2)  # several batches
     depot = make_depot()
     prose, table, other = depot.add([NewText(text=PROSE, licenses=("CC0-1.0",), tags=("encyclopedia",)),
                                      NewText(text=TABLE, licenses=("CC0-1.0",), tags=("encyclopedia",)),
@@ -61,18 +61,18 @@ def test_the_lines_of_a_depot_s_texts_are_a_scores_change_it_records_and_items_a
 
 
 def test_texts_measured_in_worker_processes_give_the_lines_measured_here(make_depot, me, monkeypatch):
-    monkeypatch.setattr("wpt_depot.measures.BATCH", 2)
+    monkeypatch.setattr("depot.measures.BATCH", 2)
     depot = make_depot()
     depot.add([NewText(text=text, licenses=("CC0-1.0",)) for text in [PROSE, TABLE, PROSE + "\n" + TABLE] * 3], me)
     here = list(score_lines(depot, "true"))
 
-    monkeypatch.setattr("wpt_depot.measures.ITEM_TEXTS", 2)
-    monkeypatch.setattr("wpt_depot.measures.IN_PROCESS", 4)  # past two work items, the rest goes to workers
+    monkeypatch.setattr("depot.measures.ITEM_TEXTS", 2)
+    monkeypatch.setattr("depot.measures.IN_PROCESS", 4)  # past two work items, the rest goes to workers
     assert list(score_lines(depot, "true")) == here
 
 
 def test_work_items_hold_at_most_their_texts_and_bytes_and_a_big_text_alone(monkeypatch):
-    from wpt_depot import measures
+    from depot import measures
     monkeypatch.setattr(measures, "ITEM_TEXTS", 3)
     monkeypatch.setattr(measures, "ITEM_BYTES", 10)
     batches = [[("a", 1, [], 2), ("b", 1, [], 2)], [("c", 1, [], 2), ("d", 1, [], 2), ("e", 1, [], 50)],

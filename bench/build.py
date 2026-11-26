@@ -1,5 +1,5 @@
 """Corpus builds of a snapshot on a synthetic depot (bench/common.py): the
-order of a snapshot's texts by export key (wpt_depot.order.of), its time and
+order of a snapshot's texts by export key (depot.order.of), its time and
 the memory it holds, projected to PROJECTED texts; a build of the snapshot
 cut at TOKENS tokens (about the tokens of the small dataset the baseline
 built), in tokens per second, warm, into a new store each run; and, to
@@ -8,7 +8,7 @@ library's texts alone (every other admitted text of the work copy refused
 first). It prints a Markdown
 report, and writes it to --out when given.
 
-    uv run python packages/wpt-depot/bench/build.py --texts 200000 --root .bench-depots --runs 5
+    uv run python packages/depot/bench/build.py --texts 200000 --root .bench-depots --runs 5
 """
 
 import argparse
@@ -26,7 +26,7 @@ import common  # noqa: E402
 from common import Bench, say  # noqa: E402
 from daily import PROJECTED  # noqa: E402
 
-from wpt_depot import order  # noqa: E402
+from depot import order  # noqa: E402
 
 TOKENS = 1_940_000  # about the tokens of the baseline's dataset build (REDESIGN-NOTES.md, bench)
 VOCAB_SIZE = 4096
@@ -50,13 +50,13 @@ def snapshot_build(bench: Bench, root: Path, snapshot: dict, tokenizer, total_to
                    name: str = "snapshot build, cut at TOKENS") -> dict:
     """The snapshot's corpus at total_tokens, built warm `runs` times into new stores: its figure, tokens per
     second (median), named so, and the record of the last build."""
-    from wpt_depot.corpus import build
-    from wpt_store import open_store
+    from corpus_build import build
+    from dock import open_dock
     say("  snapshot build")
     rates, record, tokens = [], None, 0
     with tempfile.TemporaryDirectory(prefix="stores-", dir=root) as stores:
         for run in range(bench.runs + 1):
-            store = open_store((Path(stores) / f"store-{run}").as_uri())
+            store = open_dock((Path(stores) / f"store-{run}").as_uri())
             start = time.perf_counter()
             record = build(bench.depot, snapshot["id"], data_of(snapshot, tokenizer, total_tokens), store, tokenizer,
                            address="https://bench.example", log=lambda *_: None)
@@ -124,7 +124,7 @@ def main():
         measure(bench, layout, root)
     finally:
         bench.close()
-    header = [f"- Command: `uv run python packages/wpt-depot/bench/build.py --texts {texts} --root {args.root} "
+    header = [f"- Command: `uv run python packages/depot/bench/build.py --texts {texts} --root {args.root} "
               f"--runs {args.runs}`",
               f"- Machine: {common.machine()}",
               f"- Depot: {texts:,} synthetic texts, {work.stat().st_size / (1 << 20):,.0f} MiB; "

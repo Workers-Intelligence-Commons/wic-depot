@@ -1,4 +1,4 @@
-"""Write a small synthetic depot of the format of the wpt_depot it runs with (11 or 12), and the store of its
+"""Write a small synthetic depot of the format of the depot it runs with (11 or 12), and the dock of its
 corpora, for the upgrade tests and the legacy API's golden answers (README.md beside this file says how it is run).
 
     python make_fixtures.py OUT_FOLDER
@@ -22,7 +22,7 @@ steps, in order:
     an erasure of a passage of a lib-a text, admitted and carried out; a second request left under review
     ds-two publishes tok's vocabulary; corpus built at SMALL tokens (ds-two revision 2)
     ds-two edited (shares changed, revision 3); corpus built at LARGE tokens (revision 3)
-So the store holds a corpus naming an older revision of ds-two and one naming its current revision.
+So the dock holds a corpus naming an older revision of ds-two and one naming its current revision.
 """
 
 import base64
@@ -37,10 +37,10 @@ from pathlib import Path
 
 import apsw
 
-from wpt_depot import About, Declaration, Depot, NewText, follow
-from wpt_depot.corpus import build
-from wpt_depot.schema import FORMAT
-from wpt_store import open_store
+from depot import About, Declaration, Depot, NewText, follow
+from corpus_build import build
+from depot.schema import FORMAT
+from dock import open_dock
 from wpt_tokenizer import Tokenizer
 
 ME = Declaration("Ada Lovelace", "ada@example.org", True)
@@ -94,7 +94,7 @@ def ids_in(found: list[str]) -> str:
 
 
 def serve(depot: Depot) -> ThreadingHTTPServer:
-    """The follow routes over depot, as `wpt depot web` serves them, on 127.0.0.1:UPSTREAM_PORT."""
+    """The follow routes over depot, as `depot web` serves them, on 127.0.0.1:UPSTREAM_PORT."""
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -199,7 +199,7 @@ def make(out: Path):
     row = depot.dataset_by_id(two)
     libraries = [(None, one["library"]) for one in row["libraries"]]
     depot.edit_dataset(two, "ds-two", libraries, [("en", 0.5), ("poem", None)], vocabulary=sha)
-    store = open_store((out / f"format-{FORMAT}-store").resolve().as_uri())
+    store = open_dock((out / f"format-{FORMAT}-store").resolve().as_uri())
     quiet = lambda *_: None  # noqa: E731
     build(depot, "ds-two", store, vocabulary, 1, max_tokens=SMALL, log=quiet)
     depot.edit_dataset(two, "ds-two", libraries, [("en", 0.3), ("letter", None)], vocabulary=sha)

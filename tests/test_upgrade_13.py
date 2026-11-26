@@ -1,5 +1,5 @@
 """The step to format 13 on the fixture depots (fixtures/README.md), written by the code of formats 11 and 12:
-what `wpt depot upgrade --check` says and never writes, and what the upgrade makes of the libraries and datasets."""
+what `depot upgrade --check` says and never writes, and what the upgrade makes of the libraries and datasets."""
 
 import hashlib
 import json
@@ -9,11 +9,11 @@ from pathlib import Path
 import apsw
 import pytest
 
-from wpt_depot import Depot, conversion, upgrade
-from wpt_depot.corpora import records
-from wpt_depot.errors import HalfUpgraded, OtherFormat, Refused
-from wpt_depot.schema import FORMAT, KEYS, LEGACY
-from wpt_store import store_from_settings
+from depot import Depot, conversion, upgrade
+from freight.corpora import records
+from depot.errors import HalfUpgraded, OtherFormat, Refused
+from depot.schema import FORMAT, KEYS, LEGACY
+from dock import dock_from_settings
 
 from .conftest import ME, sizes_apart, tags_apart
 
@@ -23,13 +23,13 @@ LIBRARY_FACETS = ("library", "pinned newer", "library kind", "library tag", "lib
 
 
 def copied(tmp_path: Path, format_: int, name: str = "depot") -> tuple[Path, list[dict]]:
-    """(a copy of the fixture depot of that format in tmp_path, the records of its store's corpora)."""
+    """(a copy of the fixture depot of that format in tmp_path, the records of its dock's corpora)."""
     path = tmp_path / f"{name}.sqlite"
     shutil.copy(FIXTURES / f"format-{format_}.sqlite", path)
     store = tmp_path / f"{name}-store"
     if not store.exists():
         shutil.copytree(FIXTURES / f"format-{format_}-store", store)
-    return path, records(store_from_settings(environ={"WPT_STORE": store.as_uri()}))
+    return path, records(dock_from_settings(environ={"DOCK": store.as_uri()}))
 
 
 def connected(path: Path) -> apsw.Connection:
@@ -110,7 +110,7 @@ def test_the_check_reads_without_writing_and_says_what_converts_what_it_checked_
     assert "open libraries left in the legacy tables, not converted: lib-c (fixture-3), lib-d (fixture-4)" in said
     assert "locked libraries of other depots" in said and "up-a (up-1)" in said
     assert "Names made snapshots' names: 'ds-two' -> ds-two-r2" in said
-    section = next(line for line in checked.lines if line.startswith("Recipe data section for revision 3 of the "
+    section = next(line for line in checked.lines if line.startswith("Order data section for revision 3 of the "
                                                                      "dataset ds-two"))
     data = json.loads(section.split(": ", 1)[1])
     two = next(one for one in checked.snapshots if one["name"] == "ds-two")
@@ -121,8 +121,8 @@ def test_the_check_reads_without_writing_and_says_what_converts_what_it_checked_
     assert ("11 to 12: about" in said) == (format_ == 11) and "12 to 13, tables: about" in said
     assert {"seconds", "wal", "added", "backup"} <= set(checked.cost)
     assert "full copy of the file" in said and "WAL at its largest" in said and "disk added" in said
-    assert any(line.startswith("Before: run `wpt depot backup`") for line in checked.lines)
-    assert checked.lines[-1] == "Run: wpt depot upgrade --yes"
+    assert any(line.startswith("Before: run `depot backup`") for line in checked.lines)
+    assert checked.lines[-1] == "Run: depot upgrade --yes"
 
 
 def test_a_depot_of_format_11_is_brought_to_13_in_one_run_as_the_check_said(tmp_path):
@@ -144,7 +144,7 @@ def test_a_depot_of_format_11_is_brought_to_13_in_one_run_as_the_check_said(tmp_
         ("fixture-2", 1): made["ds-mixed"]["id"]}
     assert all(not one["origin"].get("library", "").startswith("up-") for one in made.values())
     assert made["ds-two-r2"]["origin"] == {"kind": "dataset", "dataset": "fixture-1", "revision": 2, "name": "ds-two"}
-    assert any(line.startswith(f"{path}: the data section of a model recipe that builds revision 2 of the dataset")
+    assert any(line.startswith(f"{path}: the data section of a model order that builds revision 2 of the dataset")
                for line in said)
     for one in made.values():
         assert texts_of(depot, one["id"])  # its sets match its digest
@@ -368,10 +368,10 @@ def test_an_upgrade_stopped_in_any_stage_goes_on_when_run_again_and_writes_what_
         assert rows_of(path, "SELECT count(*) > 0, count(*) FILTER (WHERE text > ?) FROM taggings", (last,)) == [(1, 0)]
         assert 50 <= rows_of(path, "SELECT count(*) FROM texts_revisions WHERE id <= ?", (last,))[0][0] < 60
     for way_in in (Depot.view, Depot.open):
-        with pytest.raises((HalfUpgraded, OtherFormat), match="wpt depot upgrade"):
+        with pytest.raises((HalfUpgraded, OtherFormat), match="depot upgrade"):
             way_in(str(path))
 
-    depot, start = upgrade.upgrade(str(path), log=lambda line: None, records=[])  # the store's revisions were kept
+    depot, start = upgrade.upgrade(str(path), log=lambda line: None, records=[])  # the dock's revisions were kept
 
     assert start == 12 and depot.format() == FORMAT
     assert every_row(path, KEYS) == every_row(whole_path, KEYS)
@@ -478,7 +478,7 @@ def test_a_revision_the_snapshot_would_read_otherwise_stops_the_check_and_the_up
 
     assert files(tmp_path) == before
     assert not checked.passed and any(text in one for one in checked.failures)
-    assert "The check FAILED" in "\n".join(checked.lines) and "Run: wpt depot upgrade --yes" not in checked.lines
+    assert "The check FAILED" in "\n".join(checked.lines) and "Run: depot upgrade --yes" not in checked.lines
     with pytest.raises(Refused, match=text):
         upgrade.upgrade(str(path), log=lambda line: None, records=found)
     assert not rows_of(path, "SELECT 1 FROM snapshots WHERE origin ->> 'library' = ?", (a,))

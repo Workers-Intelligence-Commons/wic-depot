@@ -1,5 +1,5 @@
 """Benchmark of the depot's daily work, run on demand (not by pytest):
-`uv run python packages/wpt-depot/bench/daily.py [--texts N | --large] [--root DIR] [--runs 5] [--out FILE]`.
+`uv run python packages/depot/bench/daily.py [--texts N | --large] [--root DIR] [--runs 5] [--out FILE]`.
 
 It makes its own synthetic depot (bench/common.py; 200,000 texts by
 default, 2,000,000 with --large) under --root (default
@@ -34,9 +34,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 from common import LICENSES, ME, Bench, say, status_of, text_id  # noqa: E402
 
-from wpt_depot import NewText, ids  # noqa: E402
-from wpt_depot.filters import Filter  # noqa: E402
-from wpt_depot.schema import tags_now  # noqa: E402
+from depot import NewText, ids  # noqa: E402
+from depot.filters import Filter  # noqa: E402
+from depot.schema import tags_now  # noqa: E402
 
 KIND_WHERE = "kind = '{kind}'"  # over the texts view, which joins content_lists on the current content version
 KIND_JOIN = ("EXISTS (SELECT 1 FROM content_lists k WHERE k.id = texts.id AND k.version = texts.content_version "
@@ -243,7 +243,7 @@ def main():
     finally:
         bench.close()
     size = work.stat().st_size
-    header = [f"- Command: `uv run python packages/wpt-depot/bench/daily.py --texts {texts} --root {args.root} "
+    header = [f"- Command: `uv run python packages/depot/bench/daily.py --texts {texts} --root {args.root} "
               f"--runs {args.runs}`",
               f"- Machine: {common.machine()}",
               f"- Depot: {texts:,} synthetic texts, {size / (1 << 20):,.0f} MiB, made in {layout.seconds:,.0f} s; "
@@ -260,7 +260,7 @@ def main():
 
 
 def bench_format(path: Path) -> int:
-    from wpt_depot.depot import format_of
+    from depot.depot import format_of
     return format_of(str(path))
 
 
