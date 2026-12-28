@@ -5,7 +5,7 @@ import pytest
 
 from depot import licenses
 
-DOCUMENT = Path(__file__).parents[3] / "docs" / "licenses.md"
+DOCUMENT = Path(__file__).parents[1] / "docs" / "licenses.md"
 
 
 def listed(section_from: str, section_to: str) -> set[str]:

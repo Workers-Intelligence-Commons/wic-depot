@@ -1,4 +1,4 @@
-"""packages/depot/scripts/source_credits.py: the rule of each family on rows shaped as the depot's own, and a run
+"""scripts/source_credits.py: the rule of each family on rows shaped as the depot's own, and a run
 over a depot that writes the input files of `depot credits-file` and goes on after a stop."""
 
 import importlib.util

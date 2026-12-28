@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Keep the public depot web app's host in step with Cloudflare's address
-ranges (docs/depot-web.md). Runs as root on the host, from the systemd timer
+ranges (docs/web.md). Runs as root on the host, from the systemd timer
 wpt-depot-cloudflare.timer, and once by hand before the containers first start.
 
 It reads Cloudflare's IPv4 and IPv6 ranges, then:
@@ -55,7 +55,7 @@ def ranges(url: str, version: int) -> list:
 
 def write_include(networks: list) -> bool:
     """Write nginx's list; whether it differs from the one there before."""
-    text = ("# Cloudflare's address ranges, written by wpt-depot-cloudflare (deploy/depot-web)\n"
+    text = ("# Cloudflare's address ranges, written by wpt-depot-cloudflare (deploy)\n"
             + "".join(f"set_real_ip_from {net};\n" for net in networks))
     if INCLUDE.is_file() and INCLUDE.read_text(encoding="utf-8") == text:
         return False

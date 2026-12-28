@@ -1,16 +1,16 @@
 # The public depot web app
 
-`deploy/depot-web/` serves `depot web` for one depot at
+`deploy/` serves `depot web` for one depot at
 https://depot.workers-intelligence-commons.org, on one host with Docker,
 behind Cloudflare's proxy. Anyone who reaches it reads and changes the
 depot through every route, with no login; the limits below only slow each address down.
 
 ## The containers
 
-`deploy/depot-web/compose.yaml` runs three containers:
+`deploy/compose.yaml` runs three containers:
 
 - **app**: `depot web --port 8780`, on 127.0.0.1. Its image
-  (`deploy/depot-web/Dockerfile`) holds the repository's code, its Python
+  (`deploy/Dockerfile`) holds the repository's code, its Python
   libraries and the browser interface, built when the image is built, so
   the container never builds anything. `DEPOT` names
   `wpt-depot.sqlite` in the host folder `DEPOT_FOLDER`, mounted whole,
@@ -27,7 +27,7 @@ depot through every route, with no login; the limits below only slow each addres
   holds, with or without `DOCK`: the freight finds the deliveries an
   erasure reached. It reads no code repository, and builds no corpus and
   trains no vocabulary: the code the freight runs does
-  ([api/freight.md](api/freight.md)).
+  ([wic-freight's docs/freight.md](https://github.com/Workers-Intelligence-Commons/wic-freight/blob/main/docs/freight.md)).
 - **nginx**: the reverse proxy, with the limits below. It takes the
   visitor's address from the `CF-Connecting-IP` header of a request that
   comes from one of Cloudflare's address ranges. It answers only for
@@ -53,6 +53,7 @@ A request over its limit gets 429.
 | --- | --- | --- |
 | `POST` to `/api/texts/search` and `/api/texts/passages` (a page of a list or of a strip of texts, each bounded whatever the depot's size) | 5 a second | 20, at once |
 | `POST` to `/api/sql`, `/api/texts/counts` and `/api/texts/blocked` | 1 a second | 5, delayed |
+| every request to `/v1/`, what other services ask, such as a freight reading a snapshot: each only reads, and is bounded | 30 a second | 60, delayed |
 | every other `POST`, except `/api/texts/held` and `/api/snapshots/ID/strip` | 1 a second | 10, delayed |
 | every other request, those two included (the first reads only the depot's counts; the second reads a page of a snapshot's order by length, and the page follows the job that makes that order every half second) | 10 a second | 40, at once |
 
@@ -124,11 +125,11 @@ The depot lives apart from any code repository, and may serve models of
 other code. An order names a snapshot by its name, change and digest, which
 its page shows; the code the freight runs reads the snapshot through the
 depot's api module and makes the vocabulary and the corpus
-([api/freight.md](api/freight.md)).
+([wic-freight's docs/freight.md](https://github.com/Workers-Intelligence-Commons/wic-freight/blob/main/docs/freight.md)).
 
 ## Cloudflare's address ranges
 
-`deploy/depot-web/wpt-depot-cloudflare.py` runs on the host, as root,
+`deploy/wpt-depot-cloudflare.py` runs on the host, as root,
 from the systemd timer `wpt-depot-cloudflare.timer` every week. It reads
 Cloudflare's IPv4 and IPv6 ranges, then:
 
@@ -157,20 +158,20 @@ Let's Encrypt's challenges must reach port 80 over plain HTTP.
 1. Clone the repository with its submodule (`git clone --recurse-submodules`).
 2. Put the depot's file, `wpt-depot.sqlite`, in its own folder, writable by
    `DEPOT_USER`.
-3. Write the settings below into `deploy/depot-web/.env` (git-ignored). The
+3. Write the settings below into `deploy/.env` (git-ignored). The
    repository's `.env` stays out of it: the app needs a key to the corpora
    only.
 4. Install the script and its timer, then run it once:
 
    ```sh
-   sudo install -m 755 deploy/depot-web/wpt-depot-cloudflare.py /usr/local/sbin/wpt-depot-cloudflare
-   sudo install -m 644 deploy/depot-web/wpt-depot-cloudflare.service deploy/depot-web/wpt-depot-cloudflare.timer /etc/systemd/system/
+   sudo install -m 755 deploy/wpt-depot-cloudflare.py /usr/local/sbin/wpt-depot-cloudflare
+   sudo install -m 644 deploy/wpt-depot-cloudflare.service deploy/wpt-depot-cloudflare.timer /etc/systemd/system/
    sudo systemctl daemon-reload
    sudo systemctl start wpt-depot-cloudflare.service
    sudo systemctl enable --now wpt-depot-cloudflare.timer
    ```
 
-5. From `deploy/depot-web/`, start the containers:
+5. From `deploy/`, start the containers:
 
    ```sh
    docker compose up -d
@@ -186,11 +187,11 @@ Let's Encrypt's challenges must reach port 80 over plain HTTP.
    - a timer on the host, as `DEPOT_USER`, runs `depot backup` from
      a checkout whose `.env` names the dock, with `DEPOT` set to the
      depot's file;
-   - or, from `deploy/depot-web/`, `docker compose run --rm app depot
+   - or, from `deploy/`, `docker compose run --rm app depot
      backup --off` marks the depot that nothing backs up.
 
 To update, `git pull --recurse-submodules`, then `docker compose up -d
---build` from `deploy/depot-web/`. A change to the script or its systemd
+--build` from `deploy/`. A change to the script or its systemd
 files needs step 4 again. A new depot format needs the upgrade first, the
 app stopped, since the app refuses a depot of another format. One run
 brings the depot up through every format between, from format 13 at the

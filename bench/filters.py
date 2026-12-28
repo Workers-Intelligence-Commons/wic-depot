@@ -20,7 +20,7 @@ plain. A text in RARE has the tag rare. A plain text has the score symbols
 (a value in [0, 1)) in SYMBOLS of the cases, and QUALITY of the texts the
 score quality (a grade 1 to 5). Every text has a title, and no parts.
 
-    uv run python packages/depot/bench/filters.py --texts 5000000 --root .bench-depots --runs 3
+    uv run python bench/filters.py --texts 5000000 --root .bench-depots --runs 3
 
 The base is made once per size under ROOT/filters-<texts>/base.sqlite and
 kept; each run measures a copy (work.sqlite), which `--upgrade` first brings

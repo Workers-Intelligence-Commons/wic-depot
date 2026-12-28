@@ -1,9 +1,9 @@
 """Benchmark of the depot's daily work, run on demand (not by pytest):
-`uv run python packages/depot/bench/daily.py [--texts N | --large] [--root DIR] [--runs 5] [--out FILE]`.
+`uv run python bench/daily.py [--texts N | --large] [--root DIR] [--runs 5] [--out FILE]`.
 
 It makes its own synthetic depot (bench/common.py; 200,000 texts by
 default, 2,000,000 with --large) under --root (default
-/tmp/claude-1000/wpt-bench; never a real depot) and measures, on a fresh
+the folder depot-bench of the temporary folder; never a real depot) and measures, on a fresh
 copy of it, the medians of --runs runs warm and cold of: adding one text,
 Depot.show, the first page of a search (no filter, a tag, a kind),
 counting with a tag or a kind, a decision over 1,000 texts, a change of
@@ -233,7 +233,7 @@ def main():
     finally:
         bench.close()
     size = work.stat().st_size
-    header = [f"- Command: `uv run python packages/depot/bench/daily.py --texts {texts} --root {args.root} "
+    header = [f"- Command: `uv run python bench/daily.py --texts {texts} --root {args.root} "
               f"--runs {args.runs}`",
               f"- Machine: {common.machine()}",
               f"- Depot: {texts:,} synthetic texts, {size / (1 << 20):,.0f} MiB, made in {layout.seconds:,.0f} s; "

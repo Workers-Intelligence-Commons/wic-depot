@@ -1,4 +1,4 @@
-// The saves of the open text's edit (edit-saving.ts): run with `bun test` in packages/depot/ui.
+// The saves of the open text's edit (edit-saving.ts): run with `bun test` in ui.
 
 import { expect, test } from "bun:test";
 import { canonical, EditSaves, ROUNDS, type Answered } from "./edit-saving";

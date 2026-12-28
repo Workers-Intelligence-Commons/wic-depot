@@ -1,4 +1,4 @@
-"""What every benchmark of packages/depot/bench shares: the synthetic
+"""What every benchmark of bench shares: the synthetic
 depot it measures, the timing of one operation warm and cold, and the
 report.
 
@@ -35,13 +35,14 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from depot import About, Declaration, Depot, NewText
 
-DEFAULT_ROOT = Path("/tmp/claude-1000/wpt-bench")
+DEFAULT_ROOT = Path(tempfile.gettempdir()) / "depot-bench"
 GENERATOR = 1  # bump when the synthetic depot changes, so a kept base is made again
 NAME = "bench"
 ME = Declaration("Bench Person", "bench@example.org", True)

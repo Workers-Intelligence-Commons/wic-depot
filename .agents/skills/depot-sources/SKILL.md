@@ -12,7 +12,7 @@ apply to a personal depot.
 ## Where the rules live
 
 The rules on what the depot accepts live in docs/licenses.md and
-CONTRIBUTING.md. Take every rule from there and from nowhere else. A case
+docs/requirements.md. Take every rule from there and from nowhere else. A case
 they do not settle is a question for the maintainer, and the answer goes
 into the document that covers it.
 

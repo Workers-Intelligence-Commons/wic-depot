@@ -1,4 +1,4 @@
-# The public depot web app (docs/depot-web.md): `depot web` on one depot
+# The public depot web app (docs/web.md): `depot web` on one depot
 # file, behind nginx, with a Let's Encrypt certificate that certbot keeps, for
 # depot.workers-intelligence-commons.org behind Cloudflare's proxy. From this
 # folder:
@@ -33,8 +33,8 @@ name: wpt-depot-web
 services:
   app:
     build:
-      context: ../..
-      dockerfile: deploy/depot-web/Dockerfile
+      context: ..
+      dockerfile: deploy/Dockerfile
     network_mode: host
     init: true
     user: ${DEPOT_USER:-1000:1000}
@@ -45,7 +45,7 @@ services:
       DOCK: ${DOCK:-}
       DOCK_TOKEN: ${DOCK_TOKEN:-}
     volumes:
-      - ${DEPOT_FOLDER:?set DEPOT_FOLDER, the host folder that holds wpt-depot.sqlite (docs/depot-web.md)}:/depot
+      - ${DEPOT_FOLDER:?set DEPOT_FOLDER, the host folder that holds wpt-depot.sqlite (docs/web.md)}:/depot
     restart: unless-stopped
 
   nginx:
@@ -80,7 +80,7 @@ services:
           sleep "$$wait_for" & wait $$!
         done
     environment:
-      CERTBOT_EMAIL: ${CERTBOT_EMAIL:?set CERTBOT_EMAIL, the address Let's Encrypt writes to (docs/depot-web.md)}
+      CERTBOT_EMAIL: ${CERTBOT_EMAIL:?set CERTBOT_EMAIL, the address Let's Encrypt writes to (docs/web.md)}
     volumes:
       - letsencrypt:/etc/letsencrypt
       - acme-challenge:/var/www/certbot

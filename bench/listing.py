@@ -3,7 +3,7 @@ the order by export key (depot.order.of) that the depot's listing reads,
 its time and the memory it holds, projected to PROJECTED texts. It prints
 a Markdown report, and writes it to --out when given.
 
-    uv run python packages/depot/bench/listing.py --texts 200000 --root .bench-depots --runs 5
+    uv run python bench/listing.py --texts 200000 --root .bench-depots --runs 5
 """
 
 import argparse
@@ -68,7 +68,7 @@ def main():
         measure(bench)
     finally:
         bench.close()
-    header = [f"- Command: `uv run python packages/depot/bench/listing.py --texts {texts} --root {args.root} "
+    header = [f"- Command: `uv run python bench/listing.py --texts {texts} --root {args.root} "
               f"--runs {args.runs}`",
               f"- Machine: {common.machine()}",
               f"- Depot: {texts:,} synthetic texts, {work.stat().st_size / (1 << 20):,.0f} MiB; "

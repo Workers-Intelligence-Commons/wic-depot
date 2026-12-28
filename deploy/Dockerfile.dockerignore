@@ -1,18 +1,16 @@
 # What enters the build of Dockerfile beside this file, from the repository's root:
 # the code and what builds it, and nothing a machine adds (settings, environments, builds)
 *
-!apps
-!packages
+!src
+!ui
 !vendor
-!data
+!README.md
 !package.json
 !bun.lock
 !pyproject.toml
 !uv.lock
 !.python-version
 !LICENSE
-!NOTICE
-!OUTPUT-NOTICE
 **/.env
 **/.venv
 **/node_modules

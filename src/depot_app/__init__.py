@@ -185,7 +185,7 @@ and items, the decisions on them, its snapshots and erasures.
 DECLARATION is --name LEGAL_NAME --email EMAIL --accept: who decides, and
 the confirmation every decision needs (an add and an erasure request are
 decisions 'under review'). The name and email are recorded on the decision
-and are public. The requirements are docs/requirements.md in the WPT repository.
+and are public. The requirements are docs/requirements.md in the wic-depot repository.
 
 Every subcommand is a controller over depot, as every route of the
 web app is: the depot applies its rules, and a refused change writes

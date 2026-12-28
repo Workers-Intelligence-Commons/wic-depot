@@ -3,7 +3,7 @@ the texts of a depot that have none, and fix authors stored as the text of
 a Python dict.
 
 Usage:
-    uv run python packages/depot/scripts/source_credits.py --depot FILE --out FOLDER
+    uv run python scripts/source_credits.py --depot FILE --out FOLDER
         --ledger FILE [--ledger FILE ...] [--catalogue pg_catalog.csv]
         [--family NAME ...] [--range FIRST LAST]
 

@@ -68,7 +68,7 @@ only.
 ## What other services ask is a contract
 
 Other services reach a depot only over HTTP, under `/v1/`, at the address
-of its web app. `packages/depot/openapi.yaml` describes those routes, and
+of its web app. `openapi.yaml` describes those routes, and
 is the only thing of the depot they hold: they generate their client from
 it. A route answers exactly what it describes, so a change starts there.
 `tests/test_service.py` asks every route it describes and holds each
@@ -80,7 +80,7 @@ would make wait.
 
 `depot.api` is what these routes read through. It is the only module of
 `depot` that code outside the depot may import. Its contract is
-`packages/depot/docs/api.md`, and the module's docstring points to it
+`docs/api.md`, and the module's docstring points to it
 without repeating it. A change to the module changes that document in the
 same commit.
 

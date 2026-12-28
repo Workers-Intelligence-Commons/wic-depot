@@ -2,6 +2,7 @@
 name = "wic-depot"
 version = "0.1.0"
 description = "The depot: texts, items, decisions, erasures and snapshots in one SQLite file, served over HTTP with its web app"
+readme = "README.md"
 license = "AGPL-3.0-or-later"
 requires-python = ">=3.14"
 # apsw: the SQLite file, with the sessions that record each change (depot.database); attrs and httpx2: the generated

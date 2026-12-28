@@ -13,7 +13,7 @@ from depot.settings import depot_address, depot_url
 CONFIRMATION = ("I read the requirements, I accept them, and what I submit meets them. My name and email are "
                 "recorded on this decision and are public; nobody verifies them.")
 # the page the confirmation's "requirements" means
-REQUIREMENTS = "https://github.com/Workers-Intelligence-Commons/wpt/blob/main/docs/requirements.md"
+REQUIREMENTS = "https://github.com/Workers-Intelligence-Commons/wic-depot/blob/main/docs/requirements.md"
 # how far a cost may pass the one a person confirmed and still hold (unchanged): its share, then its unit of slack
 TOLERANCE = 0.1
 

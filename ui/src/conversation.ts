@@ -1,10 +1,10 @@
 // The rules of a conversation (an item of kind conversation, docs/chat-format.md),
-// as its schema says them (packages/depot/src/depot/kinds/conversation.schema.json),
+// as its schema says them (src/depot/kinds/conversation.schema.json),
 // that the chat editor (conversation-editor.tsx) and the transcript (transcript.tsx)
 // follow, with no page: the blocks each role holds, the role a new message takes,
 // a message changed to another role, the three forms of a tool call, the tools
 // known at a message, how a turn ended, and what the depot would refuse. Run its
-// tests with `bun test` in packages/depot/ui.
+// tests with `bun test` in ui.
 
 import type { Selector } from "./passage-picker";
 

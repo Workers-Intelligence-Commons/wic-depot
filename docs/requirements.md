@@ -23,8 +23,8 @@ guess.
 - Its owner has not refused AI training.
 - It is not made of personal data.
 - It is not output of another company's language model
-  ([licenses.md](licenses.md), "No distillation from another company's
-  model").
+  ([WPT's licenses.md](https://github.com/Workers-Intelligence-Commons/wpt/blob/main/docs/licenses.md), "No
+  distillation from another company's model").
 - When you are unsure, it stays under review.
 
 ## Admitting is human

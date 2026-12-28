@@ -2,7 +2,7 @@
 pairs that Firefox's translation models cover, and each model file, named
 by its sha256.
 
-The translation itself runs in the browser (packages/depot/ui/src/translation/),
+The translation itself runs in the browser (ui/src/translation/),
 so no text reaches this server for it and none leaves the machine. Nothing
 of a translation is written to the depot.
 

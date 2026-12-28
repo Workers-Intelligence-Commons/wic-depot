@@ -49,7 +49,7 @@ def built(ui: Path = UI, dist: Path = BUILT, log=say) -> Path:
             raise UiBuildFailed("this package was installed without its interface: build it in a checkout first "
                                 "(`depot serve` there does), then install it from there")
         return dist
-    root = ui.parents[2]
+    root = ui.parent
     packages = root / DESIGN_SYSTEM / "packages"
     if not packages.is_dir() or not any(packages.iterdir()):
         raise UiBuildFailed(f"{root / DESIGN_SYSTEM} is empty: run `git submodule update --init` in {root}")

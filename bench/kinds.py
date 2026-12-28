@@ -7,7 +7,7 @@ estimate, and what retagging writes per text (rows, bytes of the file and of
 the change file, seconds), measured adding one tag to TAGGED texts outside
 the timings. It prints a Markdown report, and writes it to --out when given.
 
-    uv run python packages/depot/bench/kinds.py --texts 200000 --root .bench-depots --runs 5
+    uv run python bench/kinds.py --texts 200000 --root .bench-depots --runs 5
 """
 
 import argparse
@@ -115,7 +115,7 @@ def main():
         measure(bench, layout)
     finally:
         bench.close()
-    header = [f"- Command: `uv run python packages/depot/bench/kinds.py --texts {texts} --root {args.root} "
+    header = [f"- Command: `uv run python bench/kinds.py --texts {texts} --root {args.root} "
               f"--runs {args.runs}`",
               f"- Machine: {common.machine()}",
               f"- Depot: {texts:,} synthetic texts, {work.stat().st_size / (1 << 20):,.0f} MiB; "

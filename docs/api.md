@@ -116,7 +116,7 @@ as a stream, to read before the next. It finds every one before it gives
 the first.
 
 `matched(depot, text, revision, selectors, pieced=False)` says where quote
-selectors ([chat-format.md](../../../docs/chat-format.md), "Excerpts") match the content version a
+selectors ([chat-format.md](chat-format.md), "Excerpts") match the content version a
 text's revision reads, reading it once for all of them: for each selector,
 in order, `null` when it matches no place or several, else the numbers of
 the pieces its passage lies in when `pieced` (the text is taken as

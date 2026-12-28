@@ -12,7 +12,7 @@ retag and by the credits write: rows, bytes of the file and of the change
 file a backup sends, seconds. It prints a Markdown report, and writes it to
 --out when given.
 
-    uv run python packages/depot/bench/tags.py --large --root .bench-depots --runs 5
+    uv run python bench/tags.py --large --root .bench-depots --runs 5
 """
 
 import argparse
@@ -153,7 +153,7 @@ def main():
         measure(bench, layout)
     finally:
         bench.close()
-    header = [f"- Command: `uv run python packages/depot/bench/tags.py --texts {texts} --root {args.root} "
+    header = [f"- Command: `uv run python bench/tags.py --texts {texts} --root {args.root} "
               f"--runs {args.runs}`",
               f"- Machine: {common.machine()}",
               f"- Depot: {texts:,} synthetic texts, {work.stat().st_size / (1 << 20):,.0f} MiB; "

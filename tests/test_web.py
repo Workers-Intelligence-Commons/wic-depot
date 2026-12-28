@@ -614,7 +614,7 @@ def test_a_content_change_from_the_page_of_a_text_takes_a_plain_text_or_an_item_
 
 
 def test_the_chat_editor_s_save_keeps_every_field_a_harness_records(web):
-    # what the chat editor of packages/depot/ui sends (conversation-editor.tsx): the harness, a tool named alone, tools
+    # what the chat editor of ui sends (conversation-editor.tsx): the harness, a tool named alone, tools
     # blocks, text by the harness, both raw calls, a result's value and its sub-agent's conversation, the turns' ends
     request, depot = web
     request("POST", "/api/texts", {"kind": "conversation", "content": CONVERSATION, "licenses": ["CC0-1.0"],

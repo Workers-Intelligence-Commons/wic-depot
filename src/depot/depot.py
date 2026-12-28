@@ -208,7 +208,7 @@ _REMOVED = ("(SELECT count(*) FROM taggings g WHERE g.text = {text} AND g.left_c
 _ADDED = ("(SELECT count(*) FROM json_each(:add) a WHERE NOT EXISTS (SELECT 1 FROM taggings g WHERE g.text = {text} "
           "AND g.tag = a.value AND g.left_change IS NULL))")
 # what retagging one text costs, measured adding one tag to 1,000, 10,000 and 100,000 texts of the synthetic depot of
-# 2,000,000 texts of packages/depot/bench (tags.py): the bytes the depot's file grows by, the bytes of the change
+# 2,000,000 texts of bench (tags.py): the bytes the depot's file grows by, the bytes of the change
 # file a backup sends (the rows of taggings, text_tags and text_decisions, and the copy of the text's tags its current
 # revision is rewritten with), and the seconds it takes cold; each the highest per text of those sizes, which a
 # smaller retag reaches (1,000 texts) and a larger one stays under
