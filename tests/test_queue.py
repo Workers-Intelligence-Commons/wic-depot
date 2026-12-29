@@ -13,11 +13,12 @@ from pyroaring import BitMap
 
 from depot import About, Declaration, Depot, NewText, snapshots
 from depot_app import jobs as jobs_module
-from depot_app.jobs import KIND_GONE, WRITES_BEFORE, Jobs, connected
+from depot_app.jobs import CHOOSING, CONDITION, KIND_GONE, SEARCH, WRITES_BEFORE, Jobs, connected
 from depot_app.web.routes import STATUSES, routes
 from depot_app.web.server import make_server
 from depot_app.web.pages import Pages
-from operations import answered, from_a_worker, slow_once, written_once
+from operations import answered, endless, from_a_worker, slow_once, written_once
+from running import until
 
 ME = Declaration("Ada Lovelace", "ada@example.org", True)
 TEXTS = ["the quick brown fox jumps over the lazy dog", "pack my box with five dozen liquor jugs",
@@ -110,6 +111,45 @@ def test_a_job_a_restart_of_the_web_app_cut_short_runs_again_when_the_web_app_st
     finally:
         again.stop()
     assert (found["state"], found["answer"], found["restarts"]) == ("done", {"starts": 2}, 1)
+
+
+def test_a_job_the_web_app_s_stop_cuts_every_time_fails_after_a_few_restarts(tmp_path):
+    depot = Depot.new(str(tmp_path / "depot.sqlite"), About("test-depot", "Ada Lovelace", "ada@example.org"))
+    marker = tmp_path / "began"
+    job = Jobs(depot.address, STATUSES).add("write", "a job that stops the web app", endless, str(marker))["id"]
+    for _ in range(jobs_module.RESTARTS + 1):
+        jobs = Jobs(depot.address, STATUSES)
+        jobs.start()
+        try:
+            until(marker.exists)
+        finally:
+            jobs.stop()
+        marker.unlink()
+    jobs = Jobs(depot.address, STATUSES)
+    jobs.start()
+    try:
+        found = jobs.state(job)
+    finally:
+        jobs.stop()
+    assert found["state"] == "failed" and "stopped 4 times while it ran" in found["problem"]
+
+
+@pytest.mark.parametrize("lane", [None, CONDITION, SEARCH])
+def test_a_write_in_the_request_waits_as_a_job_behind_a_job_that_writes_whatever_its_lane(tmp_path, lane):
+    depot = Depot.new(str(tmp_path / "depot.sqlite"), About("test-depot", "Ada Lovelace", "ada@example.org"))
+    for stage, writes in (("writing", True), (CHOOSING, lane is None)):  # a choice holds no lock
+        jobs = Jobs(depot.address, STATUSES)
+        assert not jobs.writing()
+        marker = tmp_path / stage
+        job = jobs.add("write", "a job that writes", endless, str(marker), stage, lane=lane)["id"]
+        jobs.start()
+        try:
+            until(marker.exists)
+            assert jobs.writing() == writes, stage
+        finally:
+            jobs.stop()
+        with connected(jobs.path, write=True) as con:
+            con.execute("DELETE FROM jobs WHERE id = ?", (job,))
 
 
 def test_a_job_may_start_worker_processes_of_its_own(tmp_path):

@@ -21,6 +21,15 @@ def slow_once(depot, marker: str, *, progress, job):
     return {"starts": starts}
 
 
+def endless(depot, marker: str, stage: str | None = None, *, progress):
+    """A write past the choice of its texts, or at that stage, that never ends; the file marker says it began."""
+    if stage is not None:
+        progress(stage)
+    Path(marker).touch()
+    while True:
+        time.sleep(1)
+
+
 def from_a_worker(depot, *, progress, job):
     """A job that starts a worker process of its own: the worker's exit code."""
     import multiprocessing

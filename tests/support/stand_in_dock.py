@@ -27,6 +27,7 @@ class StandInDock:
         self.apart: list[str] = []
         self.version: str | None = DESCRIBED.whole["info"]["version"]  # what it says its version is, None: nothing
         self.cut = False  # whether the bytes of a file are cut short
+        self.unfinished = False  # whether what compresses them stops before the end, in an answer told as whole
         dock = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -55,7 +56,7 @@ class StandInDock:
                 if kind:
                     self.send_header("Content-Type", kind)
                 if kind == "application/octet-stream" and "zstd" in self.headers.get("Accept-Encoding", ""):
-                    answer = zstd.compress(answer)
+                    answer = zstd.compress(answer)[:-1 if dock.unfinished else None]
                     self.send_header("Content-Encoding", "zstd")
                 self.send_header("Content-Length", str(len(answer)))
                 self.end_headers()

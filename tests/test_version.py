@@ -2,6 +2,7 @@
 version of the dock its client is made for."""
 
 import io
+import re
 import shutil
 import subprocess
 import sys
@@ -89,7 +90,9 @@ def test_the_client_is_what_the_description_gives_and_the_check_sees_a_change(tm
     assert checked().returncode == 1 and "client.py" in checked().stderr
     one.write_text(one.read_text().removesuffix("\n# by hand\n"))
     described = (app / "dock.openapi.yaml").read_text()
-    (app / "dock.openapi.yaml").write_text(described.replace("  version: 0.1.0", "  version: 0.2.0"))
+    changed, times = re.subn(r'^  version: "?\d+\.\d+\.\d+"?$', '  version: "99.0.0"', described, flags=re.M)
+    assert times == 1
+    (app / "dock.openapi.yaml").write_text(changed)
     assert checked().returncode == 1 and "dock_client_version.py" in checked().stderr
     (app / "dock.openapi.yaml").write_text(described)
     next((app / "dock_client" / "api" / "runs").glob("list_runs.py")).unlink()

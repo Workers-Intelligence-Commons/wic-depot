@@ -138,6 +138,35 @@ def test_the_memory_a_worker_takes_is_bounded_and_it_still_answers_after(tmp_pat
 
 
 @LINUX
+def test_a_worker_out_of_memory_ends_the_answers_it_has_before_it_is_replaced(tmp_path):
+    long = "a line of a long text\n" * 1_000_000
+    depot, [heavy, text] = depot_of(tmp_path, "word" * 30_000_000, long)
+    with running(tmp_path, depot.address, more="from depot_app.v1 import workers\nworkers.READERS = 1",
+                 DEPOT_WORKER_BYTES=str(100 << 20)) as small, small.socket(60) as slow:
+        slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 16)
+        slow.sendall(head("GET", f"/v1/texts/{text}/revisions/1/content", "Connection: close"))
+        first = slow.recv(1 << 10)
+        assert first.startswith(b"HTTP/1.1 200")
+        asked = {"asked": [{"id": heavy, "revision": 1, "selectors": [{"exact": "zebra"}]}]}
+        problem(small, 413, "too_large", "POST", "/v1/matches", asked)
+        assert small.ask("GET", "/v1/about")[0] == 200  # the one that replaces it
+        assert (first + received(slow)).endswith(b"0\r\n\r\n")  # told as whole
+
+
+def test_the_place_a_body_took_is_given_back_however_its_request_ends(tmp_path):
+    depot, [text] = depot_of(tmp_path, "a fox")
+    more = "from depot_app.v1 import workers\nworkers.BODIES = 1 << 20"
+    with running(tmp_path, depot.address, more=more, DEPOT_REQUEST_BYTES=str(1 << 20)) as service:
+        whole = json.dumps({"asked": [{"id": text, "revision": 1}]}).encode().ljust(1 << 20)  # it takes every place
+        for _ in range(3):
+            assert service.ask("POST", "/v1/contents", whole)[0] == 200
+            assert service.ask("POST", "/v1/contents", b"{".ljust(1 << 20))[0] == 400
+            with service.socket() as one:  # a caller that leaves in the middle of its body
+                one.sendall(body_of(1 << 20) + whole[:1000])
+            until(lambda: service.ask("POST", "/v1/contents", whole)[0] == 200, 10)
+
+
+@LINUX
 def test_many_long_texts_read_at_once_fit_in_the_memory_a_worker_has(service):
     """Sixty readers of a text of 40 MB, more than the workers' threads: each gets it whole."""
     with ThreadPoolExecutor(60) as pool:

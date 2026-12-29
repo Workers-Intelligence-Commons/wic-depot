@@ -67,6 +67,26 @@ def test_the_public_site_keeps_its_names_its_folder_and_its_settings():
     assert needed == {"DEPOT_FOLDER", "CERTBOT_EMAIL"}  # an update asks for no new setting
 
 
+def test_nginx_holds_each_visitor_to_the_limits_the_document_says():
+    shared, https = ((ROOT / "deploy" / "nginx" / name).read_text() for name in ("nginx.conf", "https.conf"))
+    rates = dict(re.findall(r"^    limit_req_zone \$\w+ zone=(\w+):\w+ rate=(\d+)r/s;$", shared, re.M))
+    applied = {zone: (int(rates[zone]), int(burst), not at_once) for zone, burst, at_once in
+               re.findall(r"^    limit_req zone=(\w+) burst=(\d+)( nodelay)?;$", https, re.M)}
+    said = re.findall(r"^\| .* \| (\d+) a second \| (\d+), (at once|delayed) \|$",
+                      (ROOT / "docs" / "web.md").read_text(), re.M)
+    assert applied.keys() == rates.keys()  # none is counted and never applied
+    assert sorted(applied.values()) == sorted((int(rate), int(burst), how == "delayed") for rate, burst, how in said)
+    assert re.search(r"^    limit_conn_zone \$binary_remote_addr zone=depot_conn:", shared, re.M)
+    assert re.search(r"^    limit_conn depot_conn \d+;$", https, re.M)
+    assert https.index("limit_conn depot_conn") < https.index("location") > https.index("zone=depot_service")
+
+
+def test_no_container_keeps_its_log_without_end():
+    for file in ("compose.yaml", "deploy/compose.yaml"):
+        for name, service in yaml.safe_load((ROOT / file).read_text())["services"].items():
+            assert set(service["logging"]["options"]) == {"max-size", "max-file"}, (file, name)
+
+
 # With a Docker that runs
 
 needs_docker = pytest.mark.skipif(shutil.which("docker") is None, reason="it needs Docker")

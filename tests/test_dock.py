@@ -81,3 +81,13 @@ def test_a_dock_that_does_not_answer_is_unreachable(dock_service, tmp_path):
         Dock(dock_service.url, TOKEN).has_content("0" * 64)
     with pytest.raises(DockUnreachable):
         Dock(dock_service.url, TOKEN).read_content("0" * 64, io.BytesIO())
+
+
+def test_a_compressed_file_that_ends_before_its_end_is_refused_and_nothing_of_it_is_kept(dock_service, dock, tmp_path):
+    dock_service.unfinished = True
+    for data in (DATA, b""):  # an empty one too, whose sha256 is that of nothing received
+        (tmp_path / "file").write_bytes(data)
+        stored = dock.put_from("backups/d/file", tmp_path / "file")
+        with pytest.raises(DockRefused, match="does not name"):
+            dock.fetch_into(stored, tmp_path / "again")
+        assert not (tmp_path / "again").exists()

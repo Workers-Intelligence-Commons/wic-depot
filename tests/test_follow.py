@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from depot import About, NewText, clone, follow, pull, snapshots
@@ -150,3 +152,20 @@ def test_a_clone_refuses_an_upstream_of_an_older_format_and_says_to_upgrade_it_f
             pull(follower)
         else:
             clone(address, str(tmp_path / "other.sqlite"), About("other", "G", "g@example.org"))
+
+
+def test_an_upstream_that_always_sends_the_same_page_is_left(make_depot, me, serve, tmp_path, monkeypatch):
+    upstream = make_depot("up")
+    admitted_texts(upstream, me, "upstream", 5)
+    rows, asked = follow.rows, []
+
+    def same(depot, table, ranges, after, texts=None):
+        """The page asked, told to go on from where it starts."""
+        asked.append(table)
+        assert len(asked) < 50, "it asks for the same page without end"
+        *found, _ = b"".join(rows(depot, table, ranges, after, texts)).splitlines(keepends=True)
+        return [*found, json.dumps({"next": after or ["up-1"]}).encode() + b"\n"]
+    monkeypatch.setattr(follow, "rows", same)
+    with pytest.raises(UpstreamUnreachable, match="starts nowhere further"):
+        follower_of(serve, upstream, tmp_path, "follower")
+    assert len(asked) == 2 and not (tmp_path / "follower.sqlite").exists()

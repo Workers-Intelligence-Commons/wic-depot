@@ -15,10 +15,12 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from pyroaring import BitMap
 
-from depot import About, Declaration, Depot, NewText, api
+from depot import About, Declaration, Depot, NewText, api, stopping
 from depot.schema import LONG
 from depot.snapshots import digest_of
 from depot.stopping import Limit, limited
+from depot_app.v1 import wire
+from depot_app.v1.routes import Asked
 from running import received, running
 
 ME = Declaration("Ada Lovelace", "ada@example.org", True)
@@ -143,6 +145,45 @@ def test_an_answer_an_erasure_cuts_ends_its_connection_without_the_end_of_a_whol
         # asked again, it is the text without the passage
         status, _, whole = service.ask("GET", f"/v1/texts/{one}/revisions/1/content")
         assert status == 200 and len(whole) < len(text) and whole[:1000].decode() == text[:1000]
+
+
+def test_a_read_an_erasure_cuts_before_its_first_byte_is_made_again(tmp_path, monkeypatch):
+    depot, [first, second] = depot_of(tmp_path, ["a fox", "a dog and a cat and a hen"])
+    together, cuts = api._together, [(15, 21), (5, 9)]  # each carried out once a read knows the parts it needs
+
+    def cut(view, texts):
+        if cuts:
+            depot.decide_erasure(depot.ask_erasure("asked", [(second, *cuts.pop(0))], ME), "admitted", ME)
+        yield from together(view, texts)
+    monkeypatch.setattr(api, "_together", cut)
+    body = json.dumps({"asked": [{"id": one, "revision": 1} for one in (first, second)]}).encode()
+    ours, theirs = socket.socketpair()
+    with ours:
+        with theirs:
+            asked = Asked("POST", "/v1/contents", "", body, "", False, True, time.monotonic() + 60)
+            assert wire.respond(depot.address, theirs, asked)[0] == 200
+        ours.settimeout(10)
+        assert received(ours).endswith(b"\r\n\r\n5\na fox9\na dog hen") and cuts == []
+
+
+def test_a_listing_nobody_waits_for_any_more_stops_being_made(tmp_path, monkeypatch):
+    depot, _ = depot_of(tmp_path, ["a fox"])
+    snapshot = depot.create_snapshot()["id"]
+    began, ended = threading.Event(), threading.Event()
+
+    def endless(*_):
+        began.set()
+        try:
+            for _ in range(3000):  # thirty seconds, were nobody to stop it
+                stopping.check()
+                time.sleep(0.01)
+        finally:
+            ended.set()
+    monkeypatch.setattr(api.order, "of", endless)
+    monkeypatch.setattr(api, "LINGER", 0.3)
+    with pytest.raises(stopping.Stopped), limited(Limit(None, began.is_set)):  # its caller leaves once it began
+        api.listing_size(depot.address, snapshot)
+    assert ended.wait(10), "it goes on for nobody"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the service runs under POSIX signals here")
