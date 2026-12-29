@@ -10,7 +10,9 @@ the .env file. Reading needs no token.
 
 A file of any size is sent from the disk and written to the disk as it
 comes, never held whole in memory, and what is read is checked against the
-sha256 it is known by. Nothing is sent again by itself: a file the dock did
+sha256 it is known by. Before it is asked anything, and every CHECKED
+seconds, the dock says its version, which must be one this client was made
+for (served_by). Nothing is sent again by itself: a file the dock did
 not receive whole changes nothing there, and the next backup sends it.
 """
 
@@ -19,6 +21,7 @@ import functools
 import hashlib
 import json
 import os
+import time
 from collections.abc import Iterator
 from compression import zstd
 from pathlib import Path
@@ -31,15 +34,19 @@ from depot.settings import read_env_file
 
 from .dock_client import AuthenticatedClient, Client
 from .dock_client.api.contents import head_content, put_content
+from .dock_client.api.dock import get_health
 from .dock_client.api.files import list_folders, put_file
 from .dock_client.api.records import get_record, put_record
 from .dock_client.models import Problem, ProblemCode, PutRecordBody
 from .dock_client.types import File
+from .dock_client_version import MADE_FOR
+from .version import HEADER
 
 SETTING, TOKEN_SETTING = "DOCK", "DOCK_TOKEN"
 BLOCK = 1 << 20  # bytes of a file read from the disk at a time
 CONNECT = 30.0  # seconds the dock may take to accept a connection
 SEND = 300.0  # seconds it may take to accept a block
+CHECKED = 300.0  # seconds the version a dock told is relied on
 ANSWER = 3600.0  # seconds it may take to answer once it has a whole file, which it then stores
 
 
@@ -64,8 +71,24 @@ class DockRefused(DockError):
         self.code = code
 
 
+class DockOfAnotherVersion(DockError):
+    """The dock is of a version this depot does not know how to ask, or tells none; nothing was asked of it."""
+
+
 class DockCorrupt(DockError):
     """What the dock gave does not match the sha256 it is known by; nothing of it is kept."""
+
+
+def served_by(version: str) -> bool:
+    """Whether a dock of that version answers a client made for MADE_FOR:
+    the first two numbers are the same below 1.0, the first one from there."""
+    try:
+        theirs, ours = ([int(part) for part in one.split(".")] for one in (version, MADE_FOR))
+    except ValueError:
+        return False
+    if len(theirs) != 3:
+        return False
+    return theirs[:1] == ours[:1] if ours[0] else theirs[:2] == ours[:2]
 
 
 class Dock:
@@ -74,7 +97,7 @@ class Dock:
 
     def __init__(self, url: str, token: str | None = None, answer: float = ANSWER):
         settings = {"base_url": url, "timeout": httpx2.Timeout(answer, connect=CONNECT, write=SEND)}
-        self.url = url
+        self.url, self._checked = url, None
         self._client = AuthenticatedClient(token=token, **settings) if token else Client(**settings)
 
     def folders(self, prefix: str) -> list[str]:
@@ -114,6 +137,7 @@ class Dock:
 
     def has_content(self, sha256: str) -> bool:
         """Whether the dock holds the content of that sha256."""
+        self._known()
         with self._failures():
             found = head_content.sync_detailed(sha256, client=self._client)
         if found.status_code not in (200, 404):
@@ -131,6 +155,7 @@ class Dock:
 
     def _ask(self, operation, *args, **asked):
         """What an operation of the generated client answers; its Problem raised as DockRefused."""
+        self._known()
         with self._failures():
             found = operation.sync_detailed(*args, client=self._client, **asked).parsed
         if isinstance(found, Problem):
@@ -139,6 +164,7 @@ class Dock:
 
     def _read(self, route: str, params: dict, sha256: str, file: BinaryIO):
         """The bytes of a route written into file as they come, checked against sha256."""
+        self._known()
         digest = hashlib.sha256()
         with self._failures(), self._client.get_httpx_client().stream(
                 "GET", route, params=params, headers={"Accept-Encoding": "zstd"}) as answer:
@@ -151,6 +177,23 @@ class Dock:
                 file.write(block)
         if digest.hexdigest() != sha256:
             raise DockCorrupt(f"the dock {self.url} gave bytes of the sha256 {digest.hexdigest()} for {sha256}")
+
+    def _known(self):
+        """DockOfAnotherVersion unless the dock is of a version this client was made for."""
+        if self._checked is not None and time.monotonic() - self._checked < CHECKED:
+            return
+        with self._failures():
+            found = get_health.sync_detailed(client=self._client)
+        if isinstance(found.parsed, Problem):
+            raise self._refused(found.parsed.status, found.parsed.code, found.parsed.detail)
+        version = found.headers.get(HEADER)
+        if found.status_code != 204 or version is None or not served_by(version):
+            told = f"is of version {version}" if version else f"tells no version ({HEADER})"
+            older = version is None or not served_by(version) and _numbers(version) < _numbers(MADE_FOR)
+            raise DockOfAnotherVersion(
+                f"the dock {self.url} {told}, and this depot asks a dock of version {MADE_FOR}: update "
+                f"{'the dock' if older else 'this depot'}, so that both follow the same version")
+        self._checked = time.monotonic()
 
     def _refused(self, status: int, code: str, detail: str) -> DockRefused:
         told = f": set {TOKEN_SETTING} to a token this dock accepts" if code == ProblemCode.UNAUTHORIZED else ""
@@ -167,6 +210,10 @@ class Dock:
         except (json.JSONDecodeError, KeyError, TypeError, ValueError, zstd.ZstdError) as error:
             raise DockRefused(f"the dock {self.url} answered what its description does not name "
                               f"({type(error).__name__})") from None
+
+
+def _numbers(version: str) -> list[int]:
+    return [int(part) if part.isdigit() else 0 for part in version.split(".")]
 
 
 def _plain(answer) -> Iterator[bytes]:

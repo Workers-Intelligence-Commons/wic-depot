@@ -25,6 +25,7 @@ class StandInDock:
         self.contents: dict[str, bytes] = {}
         self.asked: list[str] = []  # the operation of each request, in order
         self.apart: list[str] = []
+        self.version: str | None = DESCRIBED.whole["info"]["version"]  # what it says its version is, None: nothing
         self.cut = False  # whether the bytes of a file are cut short
         dock = self
 
@@ -33,8 +34,10 @@ class StandInDock:
 
             def _any(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                operation_id = None
                 try:
                     operation, given = DESCRIBED.check_request(self.command, self.path, self.headers, body)
+                    operation_id = operation.id
                     dock.asked.append(operation.id)
                     if operation.described.get("security") != [] and (
                             self.headers.get("Authorization") != f"Bearer {TOKEN}"):
@@ -47,6 +50,8 @@ class StandInDock:
                     dock.apart.append(str(error))
                     status, kind, answer = problem("invalid", str(error))
                 self.send_response(status)
+                if operation_id == "getHealth" and dock.version is not None:
+                    self.send_header("Service-Version", dock.version)
                 if kind:
                     self.send_header("Content-Type", kind)
                 if kind == "application/octet-stream" and "zstd" in self.headers.get("Accept-Encoding", ""):
@@ -73,6 +78,9 @@ class StandInDock:
         self._server.server_close()
 
     # one method for each operation the depot asks, named as the description names it
+
+    def getHealth(self, given, body):
+        return 204, None, b""
 
     def listFolders(self, given, body):
         under = {key[len(given["prefix"]):].split("/")[0] for key in (*self.files, *self.records)
