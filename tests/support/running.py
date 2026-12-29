@@ -1,5 +1,6 @@
 """The real program: `depot serve` in a process of its own, as a person
-starts it, with a page of one line in place of the built interface."""
+starts it, with a page of one line in place of the built interface, unless
+the test asks for the interface itself."""
 
 import contextlib
 import http.client
@@ -21,11 +22,12 @@ from pathlib import Path
 sys.path.insert(0, {support!r})
 from depot_app import main
 from depot_app.web import ui
-ui.built = lambda: Path(__file__).parent / "pages"
+{pages}
 {more}
 if __name__ == "__main__":
     sys.exit(main(["serve", "--port", {port!r}]))
 """
+PAGES = 'ui.built = lambda: Path(__file__).parent / "pages"'
 # a recursion that never ends, as a person's SQL could hold one
 FOREVER = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n"
 
@@ -60,12 +62,14 @@ def alive(pid: int) -> bool:
 class Running:
     """A service that runs: its port, its process and its log."""
 
-    def __init__(self, folder: Path, address: str, port: str = "0", more: str = "", **settings: str):
+    def __init__(self, folder: Path, address: str, port: str = "0", more: str = "",
+                 interface: bool = False, **settings: str):
         pages = folder / "pages"
         pages.mkdir(exist_ok=True)
         (pages / "index.html").write_text("<!doctype html><title>pages</title>")
         script = folder / "serve.py"
-        script.write_text(SERVE.format(support=str(Path(__file__).parent), port=port, more=more), encoding="utf-8")
+        script.write_text(SERVE.format(support=str(Path(__file__).parent), port=port, more=more,
+                                       pages="" if interface else PAGES), encoding="utf-8")
         environ = {name: value for name, value in os.environ.items() if not name.startswith(("DEPOT", "DOCK"))}
         self.log = folder / "log"
         before = len(self.log.read_text()) if self.log.exists() else 0
