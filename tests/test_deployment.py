@@ -138,9 +138,9 @@ def test_a_depot_in_a_container_is_made_kept_and_stopped(composed):
     def answers():
         return asked(composed.port, "GET", "/v1/health")[0] == 204
     until(answers, 60)
-    container = composed("ps", "-q", "depot").strip()
 
     def state(what: str) -> str:
+        container = composed("ps", "-a", "-q", "depot").strip()  # another one once Compose made it again
         return run("docker", "inspect", container, "--format", f"{{{{{what}}}}}").strip()
     until(lambda: state(".State.Health.Status") == "healthy", 60)
     assert composed("exec", "depot", "id", "-u").strip() == "1000"
@@ -152,7 +152,7 @@ def test_a_depot_in_a_container_is_made_kept_and_stopped(composed):
     assert status == 200
     text = f"/api/texts/{json.loads(answer)['id']}"
 
-    run("docker", "kill", "-s", "KILL", container)
+    run("docker", "kill", "-s", "KILL", composed("ps", "-q", "depot").strip())
     composed("up", "-d")
     until(answers, 60)
     assert b"kept" in asked(composed.port, "GET", text)[1]

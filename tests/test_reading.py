@@ -2,6 +2,7 @@
 others write: each entry once, the end told, an answer cut never taken for a
 whole one. Asked of the real program."""
 
+import contextlib
 import json
 import random
 import socket
@@ -138,9 +139,10 @@ def test_an_answer_an_erasure_cuts_ends_its_connection_without_the_end_of_a_whol
         assert first.startswith(b"HTTP/1.1 200")
         end = len(text)
         depot.decide_erasure(depot.ask_erasure("asked", [(one, end - 100, end - 1)], ME), "admitted", ME)
-        began = time.monotonic()
-        rest = received(caller)
-        assert time.monotonic() - began < 15, "the caller was left waiting"
+        rest = b""
+        with contextlib.suppress(ConnectionError):  # not TimeoutError: it would have been left waiting
+            while block := caller.recv(1 << 16):
+                rest += block
         assert not rest.endswith(b"0\r\n\r\n") and len(rest) < len(text)
         # asked again, it is the text without the passage
         status, _, whole = service.ask("GET", f"/v1/texts/{one}/revisions/1/content")

@@ -109,9 +109,8 @@ def test_a_kill_of_the_service_ends_every_helper_at_work(service):
 def test_a_kill_of_a_job_s_process_ends_the_reader_of_its_condition(service):
     before = set(children(service.process.pid))
     _, job = service.json("POST", "/api/decisions", {"status": "admitted", "selection": ENDLESS, "declaration": PERSON})
-    until(lambda: len(set(children(service.process.pid)) - before) >= 2)
+    worker = until(lambda: next((pid for pid in set(children(service.process.pid)) - before if children(pid)), None))
     ours = set(children(service.process.pid)) - before
-    worker = next(pid for pid in ours if children(pid))
     os.kill(worker, signal.SIGKILL)
     until(lambda: not any(alive(pid) for pid in ours if pid != worker and pid in children(worker)), 5)
     ended = until(lambda: (one := service.json("GET", f"/api/jobs/{job['id']}")[1])["state"] == "failed" and one)
