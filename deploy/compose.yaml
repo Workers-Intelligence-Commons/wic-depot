@@ -30,6 +30,11 @@
 # timer wpt-depot-cloudflare writes; it must run once before the first start.
 name: wpt-depot-web
 
+# Docker keeps every line of a service's log unless told to stop.
+x-logs: &logs
+  driver: json-file
+  options: {max-size: 10m, max-file: "5"}
+
 services:
   app:
     build:
@@ -47,6 +52,7 @@ services:
     volumes:
       - ${DEPOT_FOLDER:?set DEPOT_FOLDER, the host folder that holds wpt-depot.sqlite (docs/web.md)}:/depot
     restart: unless-stopped
+    logging: *logs
     stop_grace_period: 45s
     healthcheck:
       test: ["CMD", "python", "-c", "from http.client import HTTPConnection as C; c = C('127.0.0.1', 8780, timeout=10); c.request('GET', '/v1/health'); raise SystemExit(c.getresponse().status != 204)"]
@@ -63,6 +69,7 @@ services:
       - letsencrypt:/etc/letsencrypt:ro
       - acme-challenge:/var/www/certbot:ro
     restart: unless-stopped
+    logging: *logs
 
   # Gets the certificate, then renews it when it is due; nginx answers the
   # challenges on port 80 and reloads every 12 hours to pick up a new one.
@@ -91,6 +98,7 @@ services:
       - letsencrypt:/etc/letsencrypt
       - acme-challenge:/var/www/certbot
     restart: unless-stopped
+    logging: *logs
 
 volumes:
   letsencrypt:
