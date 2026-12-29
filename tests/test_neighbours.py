@@ -160,9 +160,9 @@ def test_a_part_said_too_large_is_refused_before_any_of_it_is_waited_for(monkeyp
     with socket.create_server(("127.0.0.1", 0)) as server:
         def serve():
             connection, _ = server.accept()
+            held.append(connection)
             line = json.dumps({"id": "d-1", "hash": "01" * 32, "change": 1, "size": 1 << 40}).encode() + b"\n"
             connection.sendall(head() + line)
-            held.append(connection)
         held = []
         threading.Thread(target=serve, daemon=True).start()
         began = time.monotonic()
