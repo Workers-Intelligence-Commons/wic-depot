@@ -20,8 +20,7 @@ a person's rating of an attempt, and a probe of the probes test
 import json
 from importlib.resources import files
 
-from jsonschema import Draft202012Validator
-
+from .checking import Validator, bounded
 from .errors import BadContent
 
 PLAIN = "plain"  # the kind of a text read as it is
@@ -54,9 +53,11 @@ def check_content(kind: str, schema: str, content: str):
         return
     try:
         value = json.loads(content)
-    except ValueError as error:
+    except (ValueError, RecursionError) as error:
         raise BadContent(f"an item of kind {kind} holds JSON: {error}") from None
-    problems = sorted(Draft202012Validator(json.loads(schema)).iter_errors(value), key=lambda e: list(e.path))
+    if refused := bounded(value):
+        raise BadContent(f"an item of kind {kind} is refused: {refused}")
+    problems = sorted(Validator(json.loads(schema)).iter_errors(value), key=lambda e: list(e.path))
     if problems:
         first = problems[0]
         where = "/".join(map(str, first.path)) or "the content"
