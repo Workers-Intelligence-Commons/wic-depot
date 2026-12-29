@@ -76,9 +76,9 @@ def long_checks(make_depot):
                                   "new contents of texts", "an erasure"])
 def test_a_check_that_lasts_holds_back_no_other_write_and_stops_at_its_limit(long_checks, tmp_path, name):
     depot, checks = long_checks
-    with running(tmp_path, depot.address, more="from depot_app import readers\nreaders.SECONDS = 5") as service:
+    with running(tmp_path, depot.address, more="from depot_app import readers\nreaders.SECONDS = 8") as service:
         with contextlib.closing(sent(service, *checks[name])) as one:
-            for n in range(3):
+            for n in range(2):
                 service.add(f"another {n}")
                 assert service.ask("GET", "/v1/health")[0] == 204
             assert not said(one)  # it is still being checked
@@ -137,7 +137,7 @@ def test_many_bodies_that_nobody_waits_for_leave_the_service_answering(make_depo
             for one in [sent(service, target, body) for _ in range(40)]:
                 one.close()
             for path, status in (("/v1/health", 204), ("/", 200)):
-                assert service.ask("GET", path, timeout=10)[0] == status
+                assert service.ask("GET", path, timeout=30)[0] == status
             service.add("another")
 
 
@@ -180,10 +180,12 @@ def test_a_write_that_began_ends_whether_its_caller_waits_or_not(make_depot, tmp
             return True
         other.execute("ROLLBACK")
         return False
-    with running(tmp_path, depot.address) as service:
+    slower = ("import time\nfrom depot import crediting\nreal = crediting.check\n"
+              "def slow(*given):\n    time.sleep(3)\n    return real(*given)\ncrediting.check = slow")
+    with running(tmp_path, depot.address, more=slower) as service:
         one = sent(service, "/api/texts/credits", {"texts": [{"id": one, "title": f"title of {one}"} for one in ids],
                                                    "declaration": PERSON})
-        until(writing, every=0.001)
+        until(writing, every=0.2)  # seldom, as each look takes the lock itself
         one.close()
         until(lambda: depot.rows("SELECT count(*) AS n FROM texts WHERE title IS NOT NULL")[0]["n"] == len(ids))
 

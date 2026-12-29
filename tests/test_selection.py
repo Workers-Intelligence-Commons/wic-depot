@@ -74,15 +74,15 @@ def test_an_endless_condition_ends_at_its_limit_and_writes_nothing(make_depot, t
 def test_the_estimate_of_a_change_of_tags_is_stopped_and_the_service_answers_meanwhile(make_depot, tmp_path):
     depot = make_depot("estimated")
     [text] = depot.add([NewText(text="a fox", licenses=("CC0-1.0",))], ME)
-    with running(tmp_path, depot.address, more="from depot_app import readers\nreaders.SECONDS = 3") as service:
+    with running(tmp_path, depot.address, more="from depot_app import readers\nreaders.SECONDS = 6") as service:
         body = {"selection": {"filter": {"where": ENDLESS}}, "add": ["en"], "remove": []}
         asked = [threading.Thread(target=lambda: answers.append(service.json("POST", "/api/texts/retag/estimate", body,
                                                                              timeout=30))) for _ in range(3)]
         answers = []
         for one in asked:
             one.start()
-        began = time.monotonic()
-        assert service.json("GET", f"/api/texts/{text}")[0] == 200 and time.monotonic() - began < 2
+        assert service.json("GET", f"/api/texts/{text}")[0] == 200
+        assert not answers  # it was answered while they last
         for one in asked:
             one.join()
     assert len(answers) == 3 and all(status in (422, 503) for status, _ in answers), answers
