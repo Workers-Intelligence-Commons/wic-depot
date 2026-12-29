@@ -48,6 +48,8 @@ from typing import NamedTuple
 
 import numpy as np
 
+from . import stopping
+
 
 class Sizes(NamedTuple):
     minimum: int  # bytes: no cut before this many bytes of a part
@@ -299,7 +301,7 @@ class Reader:
             return values
         for hash_, value in self.connection().execute(
                 "SELECT hash, value FROM parts WHERE id = ? AND hash IN (SELECT unhex(value) FROM json_each(?))",
-                (text, json.dumps([one.hex() for one in asked]))).fetchall():
+                (text, json.dumps([one.hex() for one in asked]))):
             hash_, value = bytes(hash_), unpacked(value)
             values[hash_] = value
             if keep and self.cache is not None:
@@ -324,9 +326,11 @@ class Reader:
                 batch.append(parts[at][0])
                 size += parts[at][1]
                 at += 1
+            stopping.check()
             values = self.raw(text, batch, keep)
-            for hash_ in batch:
-                yield values[hash_]
+            last = {hash_: place for place, hash_ in enumerate(batch)}
+            for place, hash_ in enumerate(batch):  # none is held once it was taken for the last time
+                yield values.pop(hash_) if last[hash_] == place else values[hash_]
 
 
 class Parted:

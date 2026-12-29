@@ -66,7 +66,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from . import ids, pieces, snapshots
+from . import ids, pieces, snapshots, stopping
 from .filters import TEXTS_KEY
 from .ids import export_key, export_keys
 from .kinds import PLAIN
@@ -200,6 +200,7 @@ def of(depot, snapshot: str) -> Order:
     for index, (owner, _) in enumerate(sets):
         prefix = ids.prefix(owner)
         for low in range(starts[index], starts[index + 1], CHUNK):
+            stopping.check()
             high = min(low + CHUNK, starts[index + 1])
             keys = export_keys(prefix, numbers[low:high].tolist())
             keyed[low:high] = (keys & high_mask) | np.arange(low, high, dtype=np.int64)
@@ -221,6 +222,7 @@ def of(depot, snapshot: str) -> Order:
         number = int(numbers[position])
         return export_key(ids.make(sets[index][0], number)), ranks[index], number, WHOLE
     for first, last in _ties(keyed, bits):
+        stopping.check()
         positions = (keyed[first:last] & low_mask).tolist()
         positions.sort(key=entry)
         keyed[first:last] = (keyed[first:last] & high_mask) | np.array(positions, np.int64)
@@ -277,6 +279,7 @@ def _positions(keyed: np.ndarray, low_mask: int, dropped: np.ndarray) -> Iterato
     takes among those kept: (start, end, positions)."""
     start = 0
     for low in range(0, len(keyed), CHUNK):
+        stopping.check()
         positions = keyed[low:low + CHUNK] & low_mask
         if len(dropped):
             positions = positions[~np.isin(positions, dropped)]
@@ -335,6 +338,7 @@ def _long(depot, sets, held, numbers, starts) -> dict:
                     break
     found = {}
     for start in range(0, len(asked), PAGE):
+        stopping.check()
         page = asked[start:start + PAGE]
         for at, revision, kind, length, size, tags in con.execute(
                 AT_BOUND, (json.dumps([[text, bound] for _, _, text, bound in page]),)).fetchall():
@@ -350,6 +354,7 @@ def walk(order: Order, after: Sequence | None = None) -> Iterator[Entry]:
     passed by."""
     con = order.depot.db.reader()
     for start in range(order.start(after), len(order), PAGE):
+        stopping.check()
         end = min(start + PAGE, len(order))
         numbers = order.numbers[start:end].tolist()
         sets = order.owner_sets[start:end].tolist()

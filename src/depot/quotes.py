@@ -24,6 +24,8 @@ in a text of any size holding one part and the selector's length at a time.
 
 from collections.abc import Iterable, Iterator
 
+from . import stopping
+
 
 def excerpts(conversation: dict) -> Iterator[dict]:
     """Every excerpt block of the conversation, in order: in the content of
@@ -83,6 +85,7 @@ def find_each(document: str | Iterable[str], selectors: list[dict], most: int = 
             break
         held += block
         for at in reading:
+            stopping.check()
             pattern = patterns[at]
             place = held.find(pattern, after[at] - offset)
             while place != -1 and len(found[at]) < most:

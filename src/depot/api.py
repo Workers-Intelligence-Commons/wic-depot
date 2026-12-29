@@ -7,7 +7,8 @@ of every answer. This module holds what is about its code.
 
 The depot is opened read-only (depot.depot.Depot.view), once in each
 process, and kept while VIEWS others are not asked for after it. The
-listing of a snapshot is made once from its sets (depot.order) and
+listing of a snapshot is made once from its sets (depot.order), in a
+thread of its own that goes on while somebody asks for it (LINGER), and
 kept until an erasure reaches the depot (depot.snapshots.last_erasure)
 or another snapshot is listed, so successive walks read the same
 listing and make it once; a process that serves several callers keeps
@@ -41,11 +42,12 @@ a whole content, seldom read twice, is not kept.
 import itertools
 import json
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from typing import NamedTuple
 
-from . import ids, order, pieces, quotes, snapshots
+from . import ids, order, pieces, quotes, snapshots, stopping
 from .depot import Depot, location
 from .errors import NotFound
 from .kinds import PLAIN
@@ -73,7 +75,9 @@ PARTS_ASKED = ("WITH a AS MATERIALIZED (SELECT key, value ->> 0 AS text, unhex(v
 _listed: OrderedDict = OrderedDict()  # (address, snapshot id): (last erasure, Order), the last asked at the end
 _listed_bytes = 0  # what the listings kept may take together, past the one asked last (keep)
 _lock = threading.Lock()
-_making = threading.Lock()  # held while a listing is made, so two callers never make the same one
+_making = threading.Lock()  # held while a listing is made, so they are made one at a time
+_makings: dict = {}  # (address, snapshot id): _Making, the listings being made
+LINGER = 60.0  # seconds a listing goes on being made once nobody waits for it, for a caller that asks again
 _parts = Cache(PARTS)
 
 
@@ -107,32 +111,74 @@ def _view(depot: str) -> Depot:
     return held
 
 
+class _Making:
+    """The listing of a snapshot being made in a thread of its own: a
+    caller whose own read stops leaves it to go on, for the others and for
+    its next request, until nobody has waited for it for LINGER seconds."""
+
+    def __init__(self, view: Depot, key: tuple, mark: int):
+        self.view, self.key, self.mark = view, key, mark
+        self.waited = time.monotonic()  # when somebody last waited for it
+        self.ended, self.order, self.failure = threading.Event(), None, None
+        threading.Thread(target=self._run, name="listing", daemon=True).start()
+
+    def _run(self):
+        limit = stopping.Limit(None, lambda: time.monotonic() - self.waited > LINGER)
+        try:
+            with stopping.limited(limit):
+                while not _making.acquire(timeout=stopping.LOOK):
+                    stopping.check()
+                try:
+                    self.order = _made(self.view, self.key, self.mark)
+                finally:
+                    _making.release()
+        except BaseException as error:  # raised again by each caller that waits (wait)
+            self.failure = error
+        finally:
+            with _lock:
+                if _makings.get(self.key) is self:
+                    del _makings[self.key]
+            self.ended.set()
+
+    def wait(self) -> order.Order | None:
+        """The listing once made, None when it was given up just before this caller came."""
+        while not self.ended.wait(stopping.LOOK):
+            self.waited = time.monotonic()
+            stopping.check()
+        if self.failure is not None and not isinstance(self.failure, stopping.Stopped):
+            raise self.failure
+        return self.order
+
+
+def _made(view: Depot, key: tuple, mark: int) -> order.Order:
+    """The order of the snapshot key names, made and kept."""
+    coming = snapshots.snapshot_by_id(view, key[1])["texts"] * ENTRY
+    with _lock:  # the memory of those that go is freed before the next is made
+        _listed.pop(key, None)
+        while _listed and coming + sum(len(one) * ENTRY for _, one in _listed.values()) > _listed_bytes:
+            _listed.popitem(last=False)
+    made = order.of(view, key[1])
+    with _lock:
+        _listed[key] = (mark, made)
+    return made
+
+
 def _order(view: Depot, snapshot: str) -> order.Order:
     """The order of the snapshot's texts (depot.order.of), made again
     only once an erasure reached the depot since it was made."""
     mark, key = snapshots.last_erasure(view), (view.address, snapshot)
-
-    def kept() -> order.Order | None:
+    while True:
         with _lock:
             found = _listed.get(key)
-            if found is None or found[0] != mark or found[1].depot is not view:
-                return None
-            _listed.move_to_end(key)
-            return found[1]
-    if (found := kept()) is not None:
-        return found
-    with _making:
-        if (found := kept()) is not None:
-            return found
-        coming = snapshots.snapshot_by_id(view, snapshot)["texts"] * ENTRY
-        with _lock:  # the memory of those that go is freed before the next is made
-            _listed.pop(key, None)
-            while _listed and coming + sum(len(one) * ENTRY for _, one in _listed.values()) > _listed_bytes:
-                _listed.popitem(last=False)
-        made = order.of(view, snapshot)
-        with _lock:
-            _listed[key] = (mark, made)
-        return made
+            if found is not None and found[0] == mark and found[1].depot is view:
+                _listed.move_to_end(key)
+                return found[1]
+            making = _makings.get(key)
+            if making is None or making.mark != mark or making.view is not view:
+                making = _makings[key] = _Making(view, key, mark)
+            making.waited = time.monotonic()
+        if (made := making.wait()) is not None:
+            return made
 
 
 def _placed(text: str) -> tuple[str, int] | None:
@@ -242,6 +288,7 @@ def texts(depot: str, snapshot: str, texts: Sequence[str]) -> dict[str, dict]:
     reader = view.db.reader()
     found = {}
     for text in texts:
+        stopping.check()
         if (placed := _placed(text)) is None:
             continue
         owner, number = placed
@@ -396,6 +443,7 @@ def credits(depot: str, texts: Sequence[Sequence]) -> list[dict]:
     view = _view(depot)
     found = []
     for text, revision in texts:
+        stopping.check()
         row = view.listed_text(text, revision)
         found.append({key: row[key] for key in CREDITS})
     return found
