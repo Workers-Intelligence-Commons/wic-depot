@@ -265,6 +265,7 @@ def restore(dock, to: str, at: str | None = None, name: str | None = None) -> De
         raise
     shutil.rmtree(copies, ignore_errors=True)
     made = Database(working)
+    made.checkpoint()  # a connection that writes, so the files format_of left beside this one go with its end
     made.mark_full_copy()
     made.rename(target)
     return Depot.open(str(target))

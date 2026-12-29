@@ -249,6 +249,7 @@ def test_a_depot_put_where_a_lost_one_was_backs_up_its_own_changes_alone(make_de
         depot.add([plain(f"new {n}")], me)
         backup(depot, dock)
         assert table_rows(restore(dock, str(tmp_path / f"again{n}.sqlite")).address) == table_rows(depot.address), n
+    assert not list(tmp_path.glob("*.restoring*"))
     assert set_aside(depot) == left  # every change nobody sent is still there
     assert bool(left) == ("are not of this depot" in capsys.readouterr().err)
     assert check(depot, dock) == depot.change()
