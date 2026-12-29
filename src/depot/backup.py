@@ -168,9 +168,7 @@ def check(depot: Depot, dock) -> int:
         con = found.db.connect()
         try:
             con.execute("ATTACH ? AS copy", (str(copy),))
-            apart = [table for table in KEYS if any(con.execute(
-                f"SELECT 1 FROM (SELECT * FROM {one}.{table} EXCEPT SELECT * FROM {other}.{table}) LIMIT 1").fetchall()
-                for one, other in (("main", "copy"), ("copy", "main")))]
+            apart = [table for table in KEYS if _differ(con, table)]
         finally:
             con.close()
             found.db.close()
@@ -178,6 +176,17 @@ def check(depot: Depot, dock) -> int:
         raise BackupRefused(f"the backups of {depot.name()} at its change {change} do not give the depot back: "
                             f"{', '.join(apart)} differ; run `depot backup --full`, then check again")
     return change
+
+
+def _differ(con: apsw.Connection, table: str) -> bool:
+    """Whether the table is not the same, row for row, in the connection's file and in the one attached as copy."""
+    columns = [f'"{name}"' for (name,) in con.execute("SELECT name FROM pragma_table_info(?)", (table,)).fetchall()]
+    [(ours, theirs)] = con.execute(
+        f"SELECT (SELECT count(*) FROM main.{table}), (SELECT count(*) FROM copy.{table})").fetchall()
+    return ours != theirs or bool(con.execute(
+        f"SELECT 1 FROM main.{table} a LEFT JOIN copy.{table} b "
+        f"ON {' AND '.join(f'a.{key} = b.{key}' for key in KEYS[table])} "
+        f"WHERE {' OR '.join(f'a.{one} IS NOT b.{one}' for one in columns)} LIMIT 1").fetchall())
 
 
 def restore(dock, to: str, at: str | None = None, name: str | None = None) -> Depot:
