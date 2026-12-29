@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -58,6 +59,22 @@ def test_a_signal_ends_the_service_and_every_helper_at_work(service, sent):
     until(lambda: not any(map(alive, helpers)), 5)
     with pytest.raises(OSError):
         socket.create_connection(("127.0.0.1", service.port), timeout=2)
+    assert "Traceback" not in service.log.read_text()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="it reads the signals a process ignores in /proc")
+def test_ctrl_c_which_a_terminal_sends_to_every_process_is_answered_by_the_service_alone(service):
+    helpers = [one for one in busy(service) if b"resource_tracker" not in Path(f"/proc/{one}/cmdline").read_bytes()]
+
+    def started(one: int) -> bool:  # Python has read the process's code, which ignores Ctrl+C first
+        [ignored] = [line for line in Path(f"/proc/{one}/status").read_text().splitlines() if line.startswith("SigIgn")]
+        return bool(int(ignored.split()[1], 16) >> signal.SIGINT - 1 & 1)
+    until(lambda: all(map(started, helpers)), 20)
+    for one in helpers:
+        os.kill(one, signal.SIGINT)
+    assert service.ask("GET", "/v1/about")[0] == 200
+    assert all(map(alive, helpers))
+    assert service.stop(signal.SIGINT) == 0
     assert "Traceback" not in service.log.read_text()
 
 

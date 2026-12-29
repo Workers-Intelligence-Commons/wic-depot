@@ -90,7 +90,7 @@ def test_a_person_adds_a_text_admits_it_and_makes_a_snapshot(page, service):
     page.get_by_role("dialog").get_by_role("button", name=re.compile("[Mm]ake")).last.click()
     until(lambda: service.depot.rows("SELECT count(*) AS n FROM snapshots")[0]["n"] == 2, 60)
     page.wait_for_url(re.compile("#/snapshots/"))
-    assert "2 texts" in shown(page)
+    page.get_by_text("2 texts").first.wait_for()
 
 
 def test_a_condition_typed_in_the_filter_that_never_ends_leaves_the_pages_usable(page, service):
