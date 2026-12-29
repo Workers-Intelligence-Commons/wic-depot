@@ -1,14 +1,17 @@
 """The README's commands and settings, held to the program."""
 
 import json
+import os
 import re
 import shlex
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from running import running
 
-from depot import About, Depot
+from depot import About, Declaration, Depot, NewText, backup
 from depot_app import parser
 from depot_app.limits import Limits
 from depot_app.web.hosts import SETTING
@@ -50,6 +53,32 @@ def test_the_first_text_of_the_readme_is_taken_as_written(tmp_path):
         name, value = header.split(": ")
         status, _, answer = service.ask("POST", "/api/texts", body.encode(), {name: value})
         assert (status, json.loads(answer)) == (200, {"id": "my-depot-1"})
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="it runs the commands in a POSIX shell")
+@pytest.mark.parametrize("what", ["the depot is lost", "the depot is there"])
+def test_the_restore_of_the_readme_run_as_written_gives_the_depot_back(tmp_path, dock, what):
+    depot = Depot.new(str(tmp_path / "my-depot.sqlite"), About("my-depot", "Your name", "you@example.org"))
+    depot.add_license("CC0-1.0", "Creative Commons Zero v1.0 Universal", "the text")
+    text = NewText(text="sent", licenses=("CC0-1.0",))
+    depot.add([text], Declaration("Your name", "you@example.org", True))
+    backup(depot, dock)
+    depot.add([text], Declaration("Your name", "you@example.org", True))
+    depot.db.close()
+    if what == "the depot is lost":
+        for suffix in ("", "-wal", "-shm"):
+            (tmp_path / f"my-depot.sqlite{suffix}").unlink(missing_ok=True)
+    [block] = [one for one in BLOCKS if "uv run depot restore" in one]
+    uv = tmp_path / "bin" / "uv"  # `uv run depot`, as this test's own Python runs it, but `serve`, which does not end
+    uv.parent.mkdir()
+    uv.write_text(f'#!/bin/sh\nshift 2\n[ "$1" = serve ] || exec "{sys.executable}" -c "import sys; from depot_app import main; sys.exit(main())" "$@"\n')
+    uv.chmod(0o755)
+    subprocess.run(["sh", "-e", "-c", block], cwd=tmp_path, check=True, timeout=120, env={
+        **os.environ, "PATH": f"{uv.parent}{os.pathsep}{os.environ['PATH']}", "DEPOT": "my-depot.sqlite"})
+    again = Depot.open(str(tmp_path / "my-depot.sqlite"))
+    assert again.sql("SELECT text FROM texts") == [{"text": "sent"}]
+    assert len(list((tmp_path / "before" / "my-depot.sqlite.waiting").glob("*.changeset"))) == 1  # kept, never sent
+    assert backup(again, dock)["full"] is not None
 
 
 def test_the_readme_names_every_setting_and_no_other():

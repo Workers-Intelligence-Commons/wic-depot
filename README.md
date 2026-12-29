@@ -49,6 +49,15 @@ uv run depot serve
 ```
 
 The pages are on http://localhost:8000. Ctrl+C stops the service.
+
+Each write leaves a file in `my-depot.sqlite.waiting/`, which the next
+[backup](#backup) sends. If nothing will back this depot up, say so once, and
+no file is kept:
+
+```sh
+uv run depot backup --off
+```
+
 `uv run depot --help` lists the commands, which work on the depot while it is
 served. With Docker, they run as `docker compose exec depot depot --help`.
 
@@ -115,10 +124,17 @@ a timer, for example this line of `crontab -e`, every hour:
 0 * * * * cd /path/to/wic-depot && docker compose exec -T depot depot backup
 ```
 
-`depot restore` makes a depot from the backups, in a new file:
+Without Docker, the commands are the same after `uv run`: `uv run depot
+backup`, with `DOCK` and `DOCK_TOKEN` in `.env`. If no dock will keep the
+backups, `docker compose exec depot depot backup --off` stops the depot from
+keeping a file of each write for them.
+
+To check the backups the dock holds, whatever version sent them, have them
+restored beside the depot and compared with it row by row. It takes twice the
+room of the depot, then removes what it restored:
 
 ```sh
-docker compose exec depot depot restore /data/restored.sqlite
+docker compose exec depot depot backup --check
 ```
 
 For a dock run by another Compose file of the same machine, set
@@ -132,6 +148,36 @@ docker compose stop depot
 docker compose run --rm -T depot tar -cz -C /data . > depot.tar.gz
 docker compose start depot
 ```
+
+### Restore
+
+The depot is lost, or you want it back as it was. These commands put what is
+left of it in a folder of its own, make the depot again from the backups, and
+start it. `.env` holds the `DOCK` and `DOCK_TOKEN` of the backups; on a new
+machine, clone and fill `.env` first, and leave out the line that moves the files.
+
+```sh
+docker compose stop depot
+docker compose run --rm -T depot sh -c 'mkdir /data/before && mv /data/depot.sqlite* /data/before/'
+docker compose run --rm -T depot depot restore /data/depot.sqlite
+docker compose up -d --wait
+```
+
+Without Docker, stop the service, then:
+
+```sh
+mkdir before
+mv my-depot.sqlite* before/
+uv run depot restore my-depot.sqlite
+uv run depot serve
+```
+
+`--at` after the file's name takes the depot back to a change number or a UTC
+time, and `--depot` names the one to restore when the dock keeps the backups
+of several. What was written after the last backup is not in the depot
+restored: it is in the folder `before`, whose depot, if it still opens, can be
+read with `DEPOT` set to its file. Remove that folder once you need nothing
+from it.
 
 ### Update
 

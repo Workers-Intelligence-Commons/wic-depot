@@ -1,3 +1,6 @@
+# a depot made in this folder, and what lies beside it
+/*.sqlite*
+/.*.sqlite*
 __pycache__/
 .pytest_cache/
 .venv/
