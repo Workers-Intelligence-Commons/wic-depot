@@ -404,6 +404,15 @@ def test_a_request_whose_length_is_not_plain_is_refused_and_nothing_after_it_is_
     assert answer.count(b"HTTP/1.1 ") == 1 and b"at_change" not in answer
 
 
+@pytest.mark.parametrize("lengths", [(2, 2 + len(SMUGGLED)), (2 + len(SMUGGLED), 2), (2, 2)])
+def test_a_body_of_two_lengths_is_read_by_neither(service, lengths):
+    """A proxy that reads the other one would take what follows for a request of somebody else."""
+    sent = head("POST", "/v1/contents", "Content-Type: application/json",
+                *(f"Content-Length: {one}" for one in lengths))
+    answer = service.raw(sent + b"{}" + SMUGGLED)
+    assert answer.count(b"HTTP/1.1 ") == 1 and b"the length of its body once" in answer, answer
+
+
 def test_a_refused_request_leaves_none_of_its_body_to_be_read_as_a_request(service):
     for kind, host in (("text/plain", "localhost"), ("application/json", "evil.example")):
         for target in ("/v1/contents", "/api/texts"):

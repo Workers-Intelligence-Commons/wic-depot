@@ -59,6 +59,20 @@ def test_the_readme_names_every_setting_and_no_other():
                      *(f"DEPOT_{name.upper()}" for name in Limits._fields)}
 
 
+def test_the_readme_says_the_monograms_are_not_free_to_reuse():
+    [said] = [one for one in README.split("\n\n") if "monograms" in one]
+    assert "all rights on them are reserved" in " ".join(said.split())
+
+
+def test_the_pages_and_the_commands_name_no_other_program():
+    """Besides the keys under which a browser keeps a person's choices, whose names would lose them if changed."""
+    kept = re.compile(r'const \w+ = "wpt[.-][\w.-]+";')
+    for file in [*(ROOT / "ui" / "src").rglob("*.ts*"), ROOT / "ui" / "index.html",
+                 ROOT / "src" / "depot_app" / "__init__.py", ROOT / "openapi.yaml"]:
+        text = kept.sub("", file.read_text(encoding="utf-8"))
+        assert not re.search(r"\bwpt\b|\bfreight\b", text, re.I), file
+
+
 @pytest.mark.parametrize("document", ["README.md", "CONTRIBUTING.md", *(f"docs/{one.name}" for one in
                                                                        (ROOT / "docs").glob("*.md"))])
 def test_a_document_points_only_to_files_that_exist(document):
