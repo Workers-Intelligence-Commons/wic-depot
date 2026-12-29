@@ -51,7 +51,7 @@ A request over its limit gets 429.
 | --- | --- | --- |
 | `POST` to `/api/texts/search` and `/api/texts/passages` (a page of a list or of a strip of texts, each bounded whatever the depot's size) | 5 a second | 20, at once |
 | `POST` to `/api/sql`, `/api/texts/counts` and `/api/texts/blocked` | 1 a second | 5, delayed |
-| every request to `/v1/`, what other services ask, such as a freight reading a snapshot: each only reads, and is bounded | 30 a second | 60, delayed |
+| every request to `/v1/`, what other services ask, such as a program reading a snapshot: each only reads, and is bounded | 30 a second | 60, delayed |
 | every other `POST`, except `/api/texts/held` and `/api/snapshots/ID/strip` | 1 a second | 10, delayed |
 | every other request, those two included (the first reads only the depot's counts; the second reads a page of a snapshot's order by length, and the page follows the job that makes that order every half second) | 10 a second | 40, at once |
 
@@ -74,8 +74,9 @@ refused, and its work stops when its caller leaves. A person's SQL runs in a
 process of its own, with 2 GiB of memory: 60 seconds for a read, 10 minutes
 for the choice of the texts of a write, which holds back no other write.
 
-The app answers only a request sent to 127.0.0.1, as nginx sends every one,
-and reads a body only as `application/json`. A page of another site can
+The app answers only a request sent to one of its own names, those of
+`DEPOT_URL` and of this machine, and reads a body only as
+`application/json`. A page of another site can
 therefore not write to the depot through a visitor's browser. A program
 contributes without an account, with that content type.
 
@@ -202,7 +203,9 @@ Let's Encrypt's challenges must reach port 80 over plain HTTP.
 
 To update, `git pull --recurse-submodules`, then `docker compose up -d
 --build` from `deploy/`. The app stops cleanly: a job it cuts runs again when
-it starts. A change to the script or its systemd
+it starts. Update the checkout that runs `depot backup` too, and the dock
+before both: the depot asks only a dock whose version has the same first two
+numbers as the one it was made for. A change to the script or its systemd
 files needs step 4 again. A new depot format needs the upgrade first, the
 app stopped, since the app refuses a depot of another format. One run
 brings the depot up through every format between, from format 13 at the
