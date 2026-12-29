@@ -282,9 +282,9 @@ exactly as the source gives it, with its copyright line, followed for
 Apache-2.0 by the source's own `NOTICE` content; for
 `LicenseRef-public-domain`, the proof that the work is in the public
 domain and its sources. MIT and BSD ask that their notice go with copies,
-and Apache asks for its license and the `NOTICE` content, so every model's
-notice repeats the notices and license texts of the texts it learned from
-([output-notice.md](https://github.com/Workers-Intelligence-Commons/wpt/blob/main/docs/output-notice.md)).
+and Apache asks for its license and the `NOTICE` content, so whoever
+publishes a model repeats, in its notice, the notices and license texts of
+the texts it learned from.
 
 ### Still refused
 

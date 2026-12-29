@@ -1,16 +1,15 @@
 # Conversations
 
 A conversation is always stored as one JSON object. This document says what
-the object holds. The object is the record, and the tokens a model reads are
-only one way of reading it: WPT's
-[chat format](https://github.com/Workers-Intelligence-Commons/wpt/blob/main/docs/chat-format.md) is one.
+the object holds. The object is the record. Each model reads it as tokens
+in a chat format of its own, which its own documents describe.
 
 ## Everything is recorded
 
 A conversation holds every element of what happened: the text, the
 thinking, each tool call with its arguments, each tool result, and each
 structured output. Every element is recorded, even when no training uses
-it yet. The chat format decides which elements become tokens, so a later
+it yet. A model's chat format decides which elements become tokens, so a later
 format can train on an element that an earlier one skipped, without
 recording anything again.
 
@@ -65,9 +64,9 @@ person then edits or confirms, and its metadata records that
   a limit cut it before the model closed it.
 - `effort`: optional, on an `assistant` message only. The reasoning level
   its turn was written at, a whole number from 0 to 100 in steps of 5
-  ([Reasoning levels](https://github.com/Workers-Intelligence-Commons/wpt/blob/main/docs/chat-format.md#reasoning-levels)). WPT's own harness and `wpt chat`
-  record it on every message they keep. The depot's schema does not hold it,
-  so a conversation of the depot never has one.
+  that says how much the model reasons before it answers. A harness may record
+  it on the messages it keeps. The depot's schema does not hold it, so a
+  conversation of the depot never has one.
 - `harness`: optional. The agent harness whose forms the conversation
   follows (Claude Code, OpenCode, Pi), as `name` and, when it is known,
   `version` ([Recorded from a harness](#recorded-from-a-harness)).
@@ -111,7 +110,7 @@ with no `draft` was written by the person from the start.
 | `thinking` | `text` | reasoning written before or between other blocks |
 | `tool_call` | `id`, `name`, then `arguments` or `raw` | a call to one of the tools; `arguments` is a JSON object that matches the tool's `parameters`; `raw`, in its place, keeps what the model wrote when its arguments could not be parsed: with `name`, the text of its arguments; without `name`, the whole call |
 | `tool_result` | `call`, `content`, `error`, `value`, `conversation` (the last three optional) | the answer to the `tool_call` whose `id` is `call`; `content` is a list of blocks, the text the model saw; `error` is `true` when the call failed; `value` is what the tool returned in structured form when it is known, any JSON value; `conversation` is the id of the depot conversation of the sub-agent that produced the result |
-| `json` | `value` | a structured value: any JSON value; a harness builds it, the model never writes one ([The chat format](https://github.com/Workers-Intelligence-Commons/wpt/blob/main/docs/chat-format.md#the-chat-format)) |
+| `json` | `value` | a structured value: any JSON value; a harness builds it, the model never writes one |
 | `file` | `sha256`, `media_type` | a media file such as a screenshot, stored next to the record and named by its sha256 |
 | `excerpt` | `source`, `selector` | a passage of a plain text of the depot, quoted by its content ([Excerpts](#excerpts)) |
 | `tools` | `tools` | the tools defined from this point on, a list of the same shape as the conversation's `tools` |

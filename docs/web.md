@@ -223,7 +223,7 @@ files needs step 4 again. A new depot format needs the upgrade first, the
 app stopped, since the app refuses a depot of another format. One run
 brings the depot up through every format between, from format 13 at the
 oldest: a depot of an older format is refused, and has to be brought to
-format 13 first with a wpt from the repository's history. The check,
+format 13 first with an older version of this program. The check,
 `--check`, only reads: it says what the upgrade does, what it costs (time,
 WAL, disk, and the full copy the next backup sends when a step changes the
 layout) and what to check before, and writes nothing in the depot. It runs
@@ -233,10 +233,10 @@ then (`wpt-depot.sqlite-wal` grows by what the app writes, and goes back
 to its usual size at the next checkpoint after the check), and its reads
 take disk time from the app, so run it when the site is quiet. Then stop
 the app and back the depot up right before the upgrade (`depot
-backup`, which writes nothing in the depot's tables); only the wpt of the
-old format opens that backup, so restoring it means checking out that wpt
-first. `--yes` runs the check again and upgrades only when it passes; a
-failed check writes nothing. Both sort the depot's tables in SQLite's
+backup`, which writes nothing in the depot's tables); only the version of
+this program that reads the old format opens that backup, so restoring it
+means checking out that version first. `--yes` runs the check again and
+upgrades only when it passes; a failed check writes nothing. Both sort the depot's tables in SQLite's
 temporary folder, which `SQLITE_TMPDIR` names; inside the container it
 would default to `/var/tmp`, in the container's own layer, so the commands
 point it at the depot's folder, which needs the free disk the check says on

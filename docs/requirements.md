@@ -22,9 +22,8 @@ guess.
   to keep, or the proof that it is in the public domain.
 - Its owner has not refused AI training.
 - It is not made of personal data.
-- It is not output of another company's language model
-  ([WPT's licenses.md](https://github.com/Workers-Intelligence-Commons/wpt/blob/main/docs/licenses.md), "No
-  distillation from another company's model").
+- It is not output of another company's language model: a model learns
+  nothing here from another one's answers, whatever license they come under.
 - When you are unsure, it stays under review.
 
 ## Admitting is human
