@@ -37,7 +37,7 @@ from .dock_client.api.contents import head_content, put_content
 from .dock_client.api.dock import get_health
 from .dock_client.api.files import list_folders, put_file
 from .dock_client.api.records import get_record, put_record
-from .dock_client.models import Problem, ProblemCode, PutRecordBody
+from .dock_client.models import Problem, ProblemCode, PutRecordBody, Record, Stored
 from .dock_client.types import File
 from .dock_client_version import MADE_FOR
 from .version import HEADER
@@ -102,12 +102,12 @@ class Dock:
 
     def folders(self, prefix: str) -> list[str]:
         """The names of the folders right under a key prefix that ends in '/', sorted."""
-        return self._ask(list_folders, prefix=prefix)
+        return self._ask(list_folders, list, prefix=prefix)
 
     def get_json(self, key: str) -> dict | None:
         """The record under key, None without one."""
         try:
-            return self._ask(get_record, key=key).to_dict()
+            return self._ask(get_record, Record, key=key).to_dict()
         except DockRefused as error:
             if error.code == ProblemCode.NOT_FOUND:
                 return None
@@ -115,14 +115,14 @@ class Dock:
 
     def put_json(self, key: str, record: dict) -> dict:
         """Store a record under key: the record as stored."""
-        return self._ask(put_record, key=key, body=PutRecordBody.from_dict(record)).to_dict()
+        return self._ask(put_record, Record, key=key, body=PutRecordBody.from_dict(record)).to_dict()
 
     def put_from(self, key: str, path) -> dict:
         """The local file at path stored under key, in place of any earlier one: {key, sha256, bytes}."""
         with open(path, "rb") as file:
             sha256 = hashlib.file_digest(file, "sha256").hexdigest()
             file.seek(0)
-            return self._ask(put_file, key=key, sha256=sha256, body=File(payload=file)).to_dict()
+            return self._ask(put_file, Stored, key=key, sha256=sha256, body=File(payload=file)).to_dict()
 
     def fetch_into(self, reference: dict, path):
         """The file a reference {key, sha256} names written to path, whole or not at all."""
@@ -147,17 +147,21 @@ class Dock:
     def put_content(self, sha256: str, file: BinaryIO):
         """The bytes of file from its start, whose sha256 is given, kept under it."""
         file.seek(0)
-        self._ask(put_content, sha256, body=File(payload=file))
+        self._ask(put_content, Stored, sha256, body=File(payload=file))
 
     def read_content(self, sha256: str, file: BinaryIO):
         """The content of that sha256 written into file."""
         self._read(f"/v1/contents/{sha256}", {}, sha256, file)
 
-    def _ask(self, operation, *args, **asked):
-        """What an operation of the generated client answers; its Problem raised as DockRefused."""
+    def _ask(self, operation, kind: type, *args, **asked):
+        """What an operation of the generated client answers, of that kind; its Problem raised as DockRefused."""
         self._known()
         with self._failures():
             found = operation.sync_detailed(*args, client=self._client, **asked).parsed
+            if not isinstance(found, (kind, Problem)):
+                raise TypeError(f"{type(found).__name__} in place of {kind.__name__}")
+            if kind is list and isinstance(found, list) and not all(isinstance(one, str) for one in found):
+                raise TypeError("a list of other things than names")
         if isinstance(found, Problem):
             raise self._refused(found.status, found.code, found.detail)
         return found
@@ -207,7 +211,8 @@ class Dock:
         except httpx2.HTTPError as error:
             raise DockUnreachable(f"the dock {self.url} cannot be reached, or its answer was cut short: "
                                   f"{type(error).__name__}: {error}") from None
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError, zstd.ZstdError) as error:
+        except (json.JSONDecodeError, KeyError, TypeError, AttributeError, ValueError, RecursionError,
+                zstd.ZstdError) as error:
             raise DockRefused(f"the dock {self.url} answered what its description does not name "
                               f"({type(error).__name__})") from None
 

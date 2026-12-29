@@ -72,6 +72,7 @@ TRIES times, writing nothing until it ends whole.
 
 import base64
 import binascii
+import http.client
 import json
 import urllib.error
 from collections.abc import Iterator
@@ -90,6 +91,9 @@ PAGE_ROWS = 2000  # rows in one page at most
 PAGE_BYTES = 16 << 20  # bytes of rows in one page, about
 PARTS_CHARACTERS = 32 << 20  # characters of parts asked for in one request, about
 PARTS_KEYS = 10_000  # parts named in one request at most
+LINE_BYTES = 1 << 30  # bytes of the largest row or part an upstream may send, the most SQLite stores in one value
+# what reading an answer that is cut short, or is none of an upstream's, raises
+NOT_AN_ANSWER = (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError, RecursionError)
 TIMEOUT = 100  # seconds a request may take, as the web server in front of the upstream allows
 TRIES = 3  # how many times a pull that met an erasure under way starts over
 WHOLE = ("licenses", "kinds", "pulls")  # the tables that travel whole
@@ -280,16 +284,29 @@ class Upstream:
                               {"Content-Type": "application/json"}, method="POST", timeout=TIMEOUT)
         except urllib.error.HTTPError as error:
             try:
-                problems = "; ".join(json.loads(error.read())["problems"])
-            except (ValueError, KeyError, TypeError):
+                problems = "; ".join(json.loads(error.read(LINE_BYTES))["problems"])
+            except NOT_AN_ANSWER:
                 problems = error.reason
             raise UpstreamUnreachable(f"the upstream {self.url} answered {error.code}: {problems}") from None
-        except (urllib.error.URLError, OSError) as error:
+        except (OSError, http.client.HTTPException) as error:
             raise UpstreamUnreachable(f"the upstream {self.url} cannot be reached: {error}") from None
 
+    def _broken(self, what: str, error: Exception) -> UpstreamUnreachable:
+        return UpstreamUnreachable(f"the upstream {self.url} broke off {what}, or sent what is not one: "
+                                   f"{type(error).__name__}: {error}")
+
     def head(self) -> dict:
-        with self._post("head", {}) as answer:
-            return json.loads(answer.read())
+        """What follow.head gives there, its shape checked; of an upstream of another format, its format alone is."""
+        try:
+            with self._post("head", {}) as answer:
+                top = json.loads(_line_of(answer))
+            if type(top["format"]) is not int or top["format"] == FORMAT and not (
+                    isinstance(top["name"], str) and type(top["change"]) is int
+                    and all(type(upto) is int for upto in top["bounds"].values())):
+                raise ValueError("a value of another type")
+        except NOT_AN_ANSWER as error:
+            raise self._broken("its first answer", error) from None
+        return top
 
     def page(self, table: str, ranges: dict | None, after: list | None,
              texts: list[str] | None = None) -> tuple[list[dict], list | None]:
@@ -300,29 +317,47 @@ class Upstream:
         found = []
         try:
             with self._post("rows", body) as answer:
-                for line in answer:
+                while line := _line_of(answer):
                     found.append(json.loads(line))
-        except (OSError, ValueError) as error:
-            raise UpstreamUnreachable(f"the upstream {self.url} broke off a page of {table}: {error}") from None
-        if not found or set(found[-1]) != {"next"}:
-            raise UpstreamUnreachable(f"the upstream {self.url} sent a page of {table} cut short")
-        return found[:-1], found[-1]["next"]
+                    if len(found) > PAGE_ROWS + 1:
+                        raise ValueError(f"more than {PAGE_ROWS} rows")
+            if not all(isinstance(one, dict) for one in found):
+                raise ValueError("a row that is no object")
+            if not found or set(found[-1]) != {"next"}:
+                raise ValueError("it does not say where the next one starts")
+            following = found.pop()["next"]
+            if following is not None and (not isinstance(following, list) or following == after):
+                raise ValueError("the next one starts nowhere further")
+        except NOT_AN_ANSWER as error:
+            raise self._broken(f"a page of {table}", error) from None
+        return found, following
 
     def parts(self, keys: list[tuple[str, bytes]]) -> Iterator[tuple[str, bytes, int, bytes | None]]:
         """(text id, hash, change, stored value or None when the upstream no longer holds it) of each part named."""
         try:
             with self._post("parts", {"keys": [[text, hash_.hex()] for text, hash_ in keys]}) as answer:
                 for _ in keys:
-                    header = json.loads(answer.readline())
+                    header = json.loads(_line_of(answer))
                     if header.get("missing"):
                         yield header["id"], bytes.fromhex(header["hash"]), 0, None
                         continue
-                    value = answer.read(header["size"])
-                    if len(value) != header["size"]:
-                        raise UpstreamUnreachable(f"the upstream {self.url} sent a part cut short")
-                    yield header["id"], bytes.fromhex(header["hash"]), header["change"], value
-        except (OSError, ValueError) as error:
-            raise UpstreamUnreachable(f"the upstream {self.url} broke off sending parts: {error}") from None
+                    size, change = header["size"], header["change"]
+                    if type(size) is not int or not 0 <= size <= LINE_BYTES or type(change) is not int:
+                        raise ValueError("a size no part has")
+                    value = answer.read(size)
+                    if len(value) != size:
+                        raise ValueError("it is cut short")
+                    yield header["id"], bytes.fromhex(header["hash"]), change, value
+        except NOT_AN_ANSWER as error:
+            raise self._broken("sending parts", error) from None
+
+
+def _line_of(answer) -> bytes:
+    """The next line of an answer, empty after the last; ValueError past LINE_BYTES."""
+    line = answer.readline(LINE_BYTES + 1)
+    if len(line) > LINE_BYTES:
+        raise ValueError(f"a line of more than {LINE_BYTES} bytes")
+    return line
 
 
 class _Again(Exception):
