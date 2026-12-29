@@ -80,7 +80,7 @@ def asked_over_http(port: int, bodies: list[list], encoding: str) -> tuple[int, 
             if body is None:
                 connection.close()
                 return read
-            connection.request("POST", "/v1/contents", body, {"Accept-Encoding": encoding})
+            connection.request("POST", "/v1/contents", body, {"Accept-Encoding": encoding, "Content-Type": "application/json"})
             answer = connection.getresponse()
             assert answer.status == 200
             while got := answer.readinto(buffer):
