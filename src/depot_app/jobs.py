@@ -3,15 +3,22 @@
 by length), each in a process of its own, so the web app keeps the other
 cores and answers while a job runs.
 
-The jobs run in three lanes, one job at a time in each (LANES): the write
+The jobs run in four lanes, one job at a time in each (LANES): the write
 lane runs the writes over many texts (decisions, licenses, scores, tags),
-short and each holding the depot's write lock while it writes; the heavy
-lane makes the snapshots, each holding the write lock for one short
+each choosing its texts, then holding the depot's write lock while it
+writes; the condition lane (CONDITION) runs those whose texts a person's own
+SQL or search chooses, which may take the whole time a choice has, so that
+none of them holds back the others; the heavy lane makes the snapshots, each holding the write lock for one short
 transaction at its end; the read lane runs the reads that make what a page
 shows, kept in the jobs' folder and written nowhere in the depot (a
 snapshot's order by length, depot_app.web.snapshots). So a snapshot never
 holds back a decision over many texts nor the strip of a snapshot, and a
-write run in the request waits only for the write lane (writing).
+write run in the request waits only for the write lane and for a write of
+the condition lane that chose its texts (writing).
+
+A job's process ends with the web app's, however that one ended
+(depot_app.processes), and holds a lock on a file of the jobs' folder while
+it lives, so a job is never run again beside itself.
 
 The queue is a small SQLite file beside the depot, <depot file>.jobs,
 which nothing backs up: it holds each job's kind and lane, what it does in
@@ -69,16 +76,26 @@ from pathlib import Path
 from depot import Depot, errors
 from depot.depot import location
 
+from .processes import bound
+from .readers import Readers, chosen_by
+
+try:
+    import fcntl
+except ImportError:  # Windows, which has no such lock
+    fcntl = None
+
 RESTARTS = 3  # restarts of the web app a running job lives through before it fails
 KEPT = 1000  # jobs that ended the queue keeps; the older ones go
 POLL = 0.5  # seconds between two looks of the runner at the queue and at a running job
 PROGRESS_EVERY = 1.0  # seconds between two writes of a job's progress
 LANES = {"write": "write", "snapshot": "heavy", "sizes": "read"}  # by kind
 KINDS = tuple(LANES)
+CONDITION = "condition"  # the lane of the writes whose texts a person's SQL or search chooses
+CHOOSING = "selecting the texts"  # the stage of a write that holds no lock yet (depot.depot)
+ENDING = 10.0  # seconds a job's process may take to end once told to, or to be gone when the web app starts
 KINDS_GONE = ("vocabulary", "corpus")  # the kinds of jobs the web app ran once and runs no more
 # why a job of one of those kinds fails when it was queued or running
-KIND_GONE = ("the web app no longer trains vocabularies nor builds corpora: the freight makes them (`wpt "
-             "build-resources`); nothing was done")
+KIND_GONE = "the web app no longer trains vocabularies nor builds corpora: nothing was done"
 OPEN = ("queued", "running")
 ENDED = ("done", "refused", "failed", "cancelled")
 # the operations of writes that no longer exist: a job of one queued or running when the queue file is brought up fails
@@ -232,10 +249,39 @@ class Job:
         self.path, self.id, self.work, self.key = path, job, work, key
 
 
-def _work(path: str, address: str, job: str, statuses: dict):
-    """A job's process: the operation run over the depot at address, its
+def _lock(address: str, job: str, wait: float):
+    """The open file whose lock says that the job's process lives, taken
+    within wait seconds, None when another process holds it."""
+    folder = work_folder(address)
+    folder.mkdir(parents=True, exist_ok=True)
+    file = open(folder / f"{job}.lock", "w")
+    deadline = time.monotonic() + wait
+    while fcntl is not None:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                file.close()
+                return None
+            time.sleep(0.02)
+    return file
+
+
+def _unlock(address: str, job: str, file):
+    Path(file.name).unlink(missing_ok=True)
+    file.close()
+
+
+def _work(path: str, address: str, job: str, statuses: dict, choice_seconds: float):
+    """A job's process: the operation run over the depot at address, a
+    person's SQL that chooses its texts within choice_seconds, its
     progress, then its answer or its failure, written to the queue's file
     while the job is still running there (a cancelled job keeps its state)."""
+    bound()
+    living = _lock(address, job, ENDING)
+    if living is None:  # the process of an earlier run still lives
+        return
     path = Path(path)
     with connected(path) as con:
         row = con.execute("SELECT * FROM jobs WHERE id = ?", (job,)).fetchone()
@@ -265,7 +311,9 @@ def _work(path: str, address: str, job: str, statuses: dict):
         if row["kind"] != "write":
             work = work_folder(address)
             kwargs = {**kwargs, "job": Job(path, job, work, row["key"])}
-        answer = operation(Depot.open(address), *args, progress=progress, **kwargs)
+        depot = Depot.open(address)
+        depot.selector = chosen_by(depot, Readers(address, choice_seconds))
+        answer = operation(depot, *args, progress=progress, **kwargs)
     except Exception as error:
         status = next((code for kind, code in statuses.items() if isinstance(error, kind)), None)
         if status is None:
@@ -275,15 +323,17 @@ def _work(path: str, address: str, job: str, statuses: dict):
             ended("refused", problem=f"{type(error).__name__}: {error}", status=status)
     else:
         ended("done", answer=answer)
+    _unlock(address, job, living)
 
 
 class Jobs:
     """The queue of the depot at address. statuses: the HTTP status of
     each failure an operation may meet (depot_app.web.routes.STATUSES), by
-    class; another failure fails the job."""
+    class; another failure fails the job. choice_seconds: how long a
+    person's SQL may take to choose the texts of a write."""
 
-    def __init__(self, address: str, statuses: dict | None = None):
-        self.address = address
+    def __init__(self, address: str, statuses: dict | None = None, choice_seconds: float = 600):
+        self.address, self.choice_seconds = address, choice_seconds
         self.path = jobs_file(address)
         self.statuses = statuses or {errors.DepotError: 422}
         self._context = multiprocessing.get_context("spawn")
@@ -291,15 +341,15 @@ class Jobs:
         self._stop = threading.Event()
         # set by add() and stop(), so a lane's runner takes a job queued in this process at once instead of at its
         # next look at the queue (POLL), which a job queued by another process still waits for
-        self._wake = {lane: threading.Event() for lane in dict.fromkeys(LANES.values())}
+        self._wake = {lane: threading.Event() for lane in (*dict.fromkeys(LANES.values()), CONDITION)}
         with connected(self.path):
             pass
 
     # Adding and reading
 
     def add(self, kind: str, title: str, operation, *args, key: str | None = None,
-            target: dict | None = None, **kwargs) -> dict:
-        """Queue a job of that kind (KINDS), in its lane, that does what
+            target: dict | None = None, lane: str | None = None, **kwargs) -> dict:
+        """Queue a job of that kind (KINDS), in its lane or the one given, that does what
         title says by running operation(depot, *args, progress=...,
         **kwargs), a function the job's process imports by name (and job=,
         a Job, for a kind that is not a write), for the key (a sizes job's
@@ -307,7 +357,7 @@ class Jobs:
         a sizes job of the key, for a sizes job."""
         if kind not in KINDS:
             raise ValueError(f"no kind of job {kind!r}")
-        job = secrets.token_hex(8)
+        job, lane = secrets.token_hex(8), lane or LANES[kind]
         with connected(self.path, write=True) as con:
             if kind == "snapshot" and con.execute(
                     "SELECT 1 FROM jobs WHERE kind = 'snapshot' AND state IN ('queued', 'running')").fetchone():
@@ -319,10 +369,10 @@ class Jobs:
             number = con.execute("SELECT coalesce(max(number), 0) + 1 FROM jobs").fetchone()[0]
             con.execute("INSERT INTO jobs (id, number, kind, lane, title, key, recipe, target, operation, arguments, "
                         "state, stages, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', '[]', ?)",
-                        (job, number, kind, LANES[kind], title, key, None,
+                        (job, number, kind, lane, title, key, None,
                          None if target is None else json.dumps(target), _named(operation),
                          pickle.dumps((args, kwargs)), time.time()))
-        self._wake[LANES[kind]].set()
+        self._wake[lane].set()
         return self.state(job)
 
     def open_job(self, kind: str, key: str | None = None) -> dict | None:
@@ -392,12 +442,15 @@ class Jobs:
         return [_shown(row) for row in [*open_rows, *ended_rows]]
 
     def writing(self) -> bool:
-        """Whether a job of the write lane is queued or running: the jobs of
-        the heavy lane hold the depot's write lock for no more than a short
-        transaction, so a write run in the request waits for none of them."""
+        """Whether a job of the write lane is queued or running, or one of
+        the condition lane past the choice of its texts: the jobs of the
+        heavy lane hold the depot's write lock for no more than a short
+        transaction, and a write that chooses its texts holds none, so a
+        write run in the request waits for none of them."""
         with connected(self.path) as con:
-            return con.execute("SELECT 1 FROM jobs WHERE lane = 'write' AND state IN ('queued', 'running')"
-                               ).fetchone() is not None
+            return con.execute("SELECT 1 FROM jobs WHERE lane = 'write' AND state IN ('queued', 'running') OR "
+                               "lane = ? AND state = 'running' AND coalesce(json_extract(stages, '$[#-1].stage'), ?) "
+                               "<> ?", (CONDITION, CHOOSING, CHOOSING)).fetchone() is not None
 
     def erased_since(self, snapshot: str, last_erasure: int) -> dict | None:
         """What erased_kept kept for the snapshot (its id) while the depot's
@@ -448,17 +501,30 @@ class Jobs:
         """Take up the jobs a stop cut short (again, or failed past
         RESTARTS restarts), and start a runner thread for each lane, which
         runs the lane's queued jobs one at a time until stop()."""
+        with connected(self.path) as con:
+            running = [row["id"] for row in con.execute("SELECT id FROM jobs WHERE state = 'running'")]
+        for job in running:  # the process of each is gone, or this queue has another web app, whose job it is
+            living = _lock(self.address, job, ENDING)
+            if living is None:
+                print(f"depot web: the job {job} still runs in another process: left to it", file=sys.stderr)
+            else:
+                self._again(job)
+                _unlock(self.address, job, living)
+        for lane in self._wake:
+            runner = threading.Thread(target=self._run, args=(lane,), name=f"jobs-{lane}", daemon=True)
+            runner.start()
+            self._runners.append(runner)
+
+    def _again(self, job: str):
+        """Queue again a job a stop cut short, or fail it past RESTARTS restarts."""
         with connected(self.path, write=True) as con:
-            for row in con.execute("SELECT id, restarts FROM jobs WHERE state = 'running'").fetchall():
+            for row in con.execute("SELECT id, restarts FROM jobs WHERE state = 'running' AND id = ?",
+                                   (job,)).fetchall():
                 if row["restarts"] >= RESTARTS:
                     con.execute("UPDATE jobs SET state = 'failed', status = 500, ended = ?, problem = ? WHERE id = ?",
                                 (time.time(), f"the web app stopped {row['restarts'] + 1} times while it ran", row["id"]))
                 else:
                     con.execute("UPDATE jobs SET state = 'queued', restarts = restarts + 1 WHERE id = ?", (row["id"],))
-        for lane in dict.fromkeys(LANES.values()):
-            runner = threading.Thread(target=self._run, args=(lane,), name=f"jobs-{lane}", daemon=True)
-            runner.start()
-            self._runners.append(runner)
 
     def stop(self):
         """Stop the runners, the running jobs' processes with them; the jobs stay running, so the next start takes
@@ -491,12 +557,15 @@ class Jobs:
                 self._wake[lane].clear()
                 continue
             # not a daemon: stop() ends the process instead
-            process = self._context.Process(target=_work, args=(str(self.path), self.address, job, self.statuses))
+            process = self._context.Process(target=_work, args=(str(self.path), self.address, job, self.statuses,
+                                                                self.choice_seconds))
             process.start()
             while process.is_alive():
                 process.join(POLL)
                 if self._stop.is_set() or self.state(job)["state"] == "cancelled":
                     process.terminate()
+                    process.join(ENDING)
+                    process.kill()
                     process.join()
             if self._stop.is_set():
                 return

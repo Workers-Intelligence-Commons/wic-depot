@@ -147,8 +147,7 @@ and items, the decisions on them, its snapshots and erasures.
                                           changed and how many were left out
     depot decide admit|refuse --erasure ID DECLARATION [--reason TEXT]
                                           one decision on the erasure request ID; once it is admitted,
-                                          the depot carries it out at once; it marks nothing on the dock,
-                                          `freight check` marks stale what the erasure reached there
+                                          the depot carries it out at once; it marks nothing on the dock
     depot snapshot new [--note TEXT]  a snapshot of the texts admitted now, named by the UTC time it is
                                           made (YYYY-MM-DDTHH-MM-SSZ): the change number it reads, its texts,
                                           their digest and its summary

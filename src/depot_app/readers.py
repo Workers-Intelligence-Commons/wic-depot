@@ -1,6 +1,7 @@
-"""A person's SQL, run by `depot web` in processes of their own: the
+"""A person's SQL, run by the web app in processes of their own: the
 query of POST /api/sql and the condition of a filter (search, passages,
-count, blocked).
+count, blocked, the estimate of a change of tags, and the choice of the
+texts of a write, which a job asks too: chosen_by).
 
 A reader process opens the depot's file read-only (Depot.view): every
 statement of a person runs on a connection that opens the file with
@@ -25,16 +26,18 @@ its answer as JSON itself, and the server sends those bytes as they are.
 
 import json
 import multiprocessing
-from datetime import date, datetime
-import sys
 import threading
 import time
 import weakref
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import date, datetime
 
 from depot import Depot, errors
 from depot.errors import TimeLimitReached
+from depot.filters import Filter
 
-from .server import Encoded
+from .processes import bound, capped
 
 SECONDS = 60  # a request's whole time, under the 100 seconds a proxy in front waits
 MEMORY = 2 << 30  # bytes of data a reader process may hold more than it holds once started
@@ -43,7 +46,14 @@ MEMORY = 2 << 30  # bytes of data a reader process may hold more than it holds o
 READERS = 4
 KEPT = 4  # idle reader processes kept for the next requests
 ANSWER_ROWS = 100_000  # rows a query's answer holds at most
+SLACK = 100_000  # ids a choice may give past the texts the depot counts, which another write may add meanwhile
 ANSWER_BYTES = 16 << 20  # bytes of JSON a query's answer holds at most
+
+
+@dataclass(frozen=True)
+class Encoded:
+    """A JSON answer encoded already, sent as these bytes."""
+    data: bytes
 
 
 class ReaderLost(errors.DepotError):
@@ -83,11 +93,20 @@ def _plain(value):
     return value.isoformat() if isinstance(value, (datetime, date)) else str(value)
 
 
-def _held() -> int:
-    """The bytes of data this process holds now, as the system's limit counts them (Linux)."""
-    with open("/proc/self/status", encoding="utf-8") as status:
-        found = next(line for line in status if line.startswith("VmData:"))
-    return int(found.split()[1]) * 1024
+def _selected(depot: Depot, connection, texts: str | Filter):
+    """The choice of a write's texts sent as it is read: ("at", the change
+    number before it), ("ids", a list of them) as often as needed, then
+    ("done", None). A condition can give no more ids than the depot has
+    texts: past that, it is none, and is refused."""
+    at, blocks = depot.selected(texts)
+    connection.send(("at", at))
+    left = depot.rows("SELECT coalesce(sum(texts), 0) AS n FROM counts WHERE facet = 'texts'")[0]["n"] + SLACK
+    for block in blocks:
+        left -= len(block)
+        if left < 0:
+            raise errors.BadQuery("the condition gives more ids than the depot has texts")
+        connection.send(("ids", block))
+    connection.send(("done", None))
 
 
 def _serve(address: str, memory: int, answer: tuple[int, int], seconds: float, connection):
@@ -98,18 +117,16 @@ def _serve(address: str, memory: int, answer: tuple[int, int], seconds: float, c
     since the process imports this module anew. It first reads once with
     each kind of job, a read that matches nothing, so the cap is set on top
     of what reading holds."""
+    bound()
     depot = Depot.view(address)
     depot.sql("SELECT 1")
     depot.search("false")
     depot.passages("false")
     depot.count("false", texts=[])
     depot.blocked("false")
-    if sys.platform == "linux":
-        import resource
-        held = _held()
-        resource.setrlimit(resource.RLIMIT_DATA, (held + memory, held + memory))
+    capped(memory)
     jobs = {"sql": lambda query: _sql(depot, query, *answer), "search": depot.search, "passages": depot.passages,
-            "count": depot.count, "blocked": depot.blocked}
+            "count": depot.count, "blocked": depot.blocked, "retag_estimate": depot.retag_estimate}
     while True:
         try:
             job, args = connection.recv()
@@ -117,6 +134,9 @@ def _serve(address: str, memory: int, answer: tuple[int, int], seconds: float, c
             return
         depot.db.deadline = time.monotonic() + seconds
         try:
+            if job == "selected":
+                _selected(depot, connection, *args)
+                continue
             found = jobs[job](*args)
             connection.send(("done", json.dumps(found, ensure_ascii=False, default=_plain).encode()))
         except errors.DepotError as error:
@@ -130,9 +150,9 @@ def _serve(address: str, memory: int, answer: tuple[int, int], seconds: float, c
 class Reader:
     """One reader process and the connection to it."""
 
-    def __init__(self, context, address: str):
+    def __init__(self, context, address: str, seconds: float):
         self.connection, theirs = context.Pipe()
-        self.process = context.Process(target=_serve, args=(address, MEMORY, (ANSWER_ROWS, ANSWER_BYTES), SECONDS,
+        self.process = context.Process(target=_serve, args=(address, MEMORY, (ANSWER_ROWS, ANSWER_BYTES), seconds,
                                                             theirs), daemon=True)
         self.process.start()
         theirs.close()
@@ -149,45 +169,68 @@ def _stop(readers: list[Reader]):
 
 
 class Readers:
-    """The reader processes of the depot at address."""
+    """The reader processes of the depot at address, each answering within
+    seconds (SECONDS by default)."""
 
-    def __init__(self, address: str):
-        self.address = address
+    def __init__(self, address: str, seconds: float | None = None):
+        self.address, self._seconds = address, seconds
         self._context = multiprocessing.get_context("spawn")
         self._running = threading.BoundedSemaphore(READERS)
         self._kept: list[Reader] = []
         self._lock = threading.Lock()
         weakref.finalize(self, _stop, self._kept)  # the kept readers end with the routes that use them
 
+    @property
+    def seconds(self) -> float:
+        return SECONDS if self._seconds is None else self._seconds
+
     def run(self, job: str, *args) -> Encoded:
-        """The answer of job (sql, search, passages, count or blocked) over
-        the depot with args, within SECONDS, as JSON the reader encoded: the
-        depot's failure as it is; NoReaderFree when
-        no reader was free within SECONDS; TimeLimitReached or ReaderLost
+        """The answer of job (sql, search, passages, count, blocked or
+        retag_estimate) over the depot with args, within seconds, as JSON
+        the reader encoded: the depot's failure as it is; NoReaderFree when
+        no reader was free within seconds; TimeLimitReached or ReaderLost
         when the reader was stopped or ended."""
-        deadline = time.monotonic() + SECONDS
-        if not self._running.acquire(timeout=SECONDS):
-            raise NoReaderFree(f"no reader was free within {SECONDS:g} seconds: send the request again later")
+        [(_, answer)] = self._answers(job, args)
+        return Encoded(answer)
+
+    def selected(self, texts: str | Filter) -> tuple[int, Iterator[list[str]]]:
+        """What Depot.selected gives, matched by a reader; its failures are those of run."""
+        answers = self._answers("selected", (texts,))
+        _, at = next(answers)
+        return at, (found for kind, found in answers if kind == "ids")
+
+    def _answers(self, job: str, args: tuple) -> Iterator[tuple]:
+        """What a reader answers to the job, one after the other until it is done."""
+        deadline = time.monotonic() + self.seconds
+        if not self._running.acquire(timeout=self.seconds):
+            raise NoReaderFree(f"no reader was free within {self.seconds:g} seconds: send the request again later")
+        reader = None
         try:
             reader = self._take()
             try:
                 reader.connection.send((job, args))
-                if not reader.connection.poll(max(0.0, deadline - time.monotonic())):
-                    reader.kill()
-                    raise TimeLimitReached(f"the reads ran past their limit of {SECONDS:g} seconds and were stopped")
-                answer = reader.connection.recv()
+                while True:
+                    if not reader.connection.poll(max(0.0, deadline - time.monotonic())):
+                        raise TimeLimitReached(f"the reads ran past their limit of {self.seconds:g} seconds and were "
+                                               "stopped")
+                    answer = reader.connection.recv()
+                    if answer[0] in ("done", "refused"):
+                        break
+                    yield answer
             except (EOFError, OSError):
-                reader.kill()
                 raise ReaderLost(f"the process of the reads ended before it answered: they went past {MEMORY} "
                                  "bytes of memory") from None
             self._keep(reader)
+            reader = None
         finally:
+            if reader is not None:  # stopped, ended, or its answer no longer read
+                reader.kill()
             self._running.release()
-        if answer[0] == "done":
-            return Encoded(answer[1])
-        kinds = {one.__name__: one for one in (ReaderLost, AnswerTooLarge)}
-        kind = kinds.get(answer[1]) or getattr(errors, answer[1], errors.DepotError)
-        raise kind(answer[2])
+        if answer[0] == "refused":
+            kinds = {one.__name__: one for one in (ReaderLost, AnswerTooLarge)}
+            raise (kinds.get(answer[1]) or getattr(errors, answer[1], errors.DepotError))(answer[2])
+        if answer[1] is not None:
+            yield answer
 
     def _take(self) -> Reader:
         with self._lock:
@@ -196,7 +239,7 @@ class Readers:
                 if reader.process.is_alive():
                     return reader
                 reader.kill()
-        return Reader(self._context, self.address)
+        return Reader(self._context, self.address, self.seconds)
 
     def _keep(self, reader: Reader):
         with self._lock:
@@ -204,3 +247,14 @@ class Readers:
                 self._kept.append(reader)
                 return
         reader.kill()
+
+
+def chosen_by(depot: Depot, readers: Readers):
+    """What chooses the texts of a write over depot (Depot.selector): a
+    reader of readers when a person wrote what is matched, a condition or
+    the words of a search, else the depot itself, whose own queries read
+    its indexes."""
+    def selected(texts: str | Filter):
+        own = isinstance(texts, Filter) and not (texts.where or "").strip() and not (texts.search or "").strip()
+        return depot.selected(texts) if own else readers.selected(texts)
+    return selected

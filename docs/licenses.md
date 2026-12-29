@@ -16,16 +16,19 @@ AGPL-3.0-or-later.
 | attrs | 26.1.0 | MIT |
 | colorama | 0.4.6 | BSD-3-Clause |
 | execnet | 2.1.2 | MIT |
+| greenlet | 3.5.6 | MIT AND PSF-2.0 |
 | h11 | 0.16.0 | MIT |
 | httpcore2 | 2.18.3 | BSD-3-Clause |
 | httpx2 | 2.18.3 | BSD-3-Clause |
 | httpx2-jsfetch | 1.0 | BSD-3-Clause |
+| hypothesis | 6.179.0 | MPL-2.0, whose section 3.3 lets it be combined with AGPL-3.0-or-later code; the tests run it, and nothing ships it |
 | idna | 3.20 | BSD-3-Clause |
 | iniconfig | 2.3.1 | MIT |
 | jsonschema | 4.26.0 | MIT |
 | jsonschema-specifications | 2025.9.1 | MIT |
 | numpy | 2.5.4 | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 |
 | packaging | 26.3 | Apache-2.0 OR BSD-2-Clause |
+| playwright | 1.66.1 | Apache-2.0; its driver includes Node.js (MIT) and the packages of its `ThirdPartyNotices.txt`; the browser tests run it, and nothing ships it |
 | pluggy | 1.6.0 | MIT |
 | pygments | 2.21.0 | BSD-2-Clause |
 | pyroaring | 1.2.0 | MIT; its compiled part includes CRoaring (Apache-2.0 OR MIT) |
@@ -34,6 +37,7 @@ AGPL-3.0-or-later.
 | pyyaml | 6.0.3 | MIT |
 | referencing | 0.37.0 | MIT |
 | rpds-py | 2026.9.1 | MIT |
+| sortedcontainers | 2.4.0 | Apache-2.0 |
 | truststore | 0.10.5 | MIT |
 | typing-extensions | 4.16.0 | PSF-2.0 |
 

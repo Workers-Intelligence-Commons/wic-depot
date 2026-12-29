@@ -302,7 +302,7 @@ def test_a_connection_carries_many_requests_and_one_that_cannot_be_read_ends_it(
         assert connection.sock is kept
     status, headers, answer = ask(held.port, "POST", "/v1/contents", b"",
                                   {"Content-Length": str(1 << 40)}, connection)
-    assert (status, headers["Connection"], json.loads(answer)["code"]) == (400, "close", "invalid")
+    assert (status, headers["Connection"], json.loads(answer)["code"]) == (413, "close", "too_large")
     connection.close()
 
 
@@ -321,7 +321,8 @@ def test_callers_that_do_not_read_their_answers_hold_neither_the_web_app_nor_the
         for _ in range(READERS * THREADS // 2):
             connection = socket.create_connection(("127.0.0.1", held.port), timeout=60)
             stuck.append(connection)
-            connection.sendall(b"POST /v1/contents HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+            connection.sendall(b"POST /v1/contents HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                               b"Content-Length: %d\r\n\r\n" % len(body) + body)
         for connection in stuck:
             assert connection.recv(16).startswith(b"HTTP/1.1 200")  # its answer began
         assert ask(held.port, "GET", "/api/ping")[0] == 200

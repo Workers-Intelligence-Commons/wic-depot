@@ -12,17 +12,23 @@ them. The tests hold them to the description.
 import json
 import re
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NamedTuple
 from urllib.parse import parse_qsl, unquote
 
 from depot import api
 from depot.errors import HalfUpgraded, NotADepot, NotFound, OtherFormat, Refused
 
-STATUSES = {"invalid": 400, "not_found": 404, "refused": 422, "internal": 500, "unavailable": 503}
+from ..version import HEADER, VERSION
+
+STATUSES = {"invalid": 400, "not_found": 404, "too_large": 413, "unsupported_media_type": 415, "misdirected": 421,
+            "refused": 422, "internal": 500, "unavailable": 503, "timeout": 504}
 JSON, BYTES = "application/json", "application/octet-stream"
 IDS = 65_536  # texts, licenses or notices one request names at most
 CONTENTS = 4_096  # contents, or texts to match passages in, one request names at most
+PASSAGES = 65_536  # passages one request looks for at most, in all its texts together
+VALUES = 1_000_000  # values the JSON of a body holds at most, which bounds the memory it takes once read
+STRING = re.compile(rb'"[^"\\]*+(?:\\.[^"\\]*+)*+"', re.DOTALL)
 LARGEST = (1 << 63) - 1  # the largest number the depot stores: one past it names nothing, as this one does
 KEY = re.compile(r"-?[0-9]{1,19}")
 
@@ -44,6 +50,7 @@ class Asked(NamedTuple):
     encodings: str  # its Accept-Encoding
     chunked: bool  # whether its caller reads a chunked answer (HTTP/1.1)
     close: bool  # whether the connection ends with this answer
+    deadline: float  # when its answer must have begun, a time.monotonic() value
 
 
 @dataclass(frozen=True)
@@ -52,6 +59,7 @@ class Answer:
     status: int
     kind: str | None = None
     chunks: Iterator[bytes] = iter(())
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 def answer(depot: str, asked: Asked) -> Answer:
@@ -95,6 +103,8 @@ class _Input:
 
     def body(self, *names: str) -> dict:
         """The body, an object that holds no other name than names."""
+        if values(self._body) > VALUES:
+            raise Problem("too_large", f"the body holds more than {VALUES} values: ask in several requests")
         try:
             found = json.loads(self._body)
             if b"\\ud" in self._body.lower():  # half of a character, which no text of the depot holds
@@ -102,6 +112,15 @@ class _Input:
         except (ValueError, RecursionError) as error:
             raise Problem("invalid", f"the body is not JSON in UTF-8: {error}") from None
         return _object("the body", found, names)
+
+
+def values(body: bytes, most: int = VALUES) -> int:
+    """About how many values the JSON of a body holds, never fewer, without reading it: what separates them,
+    outside its strings once they are more than most."""
+    def counted(found: bytes) -> int:
+        return found.count(b",") + found.count(b"[") + found.count(b"{") + 1
+    count = counted(body)
+    return count if count <= most else counted(STRING.sub(b"", body))
 
 
 def _parsed(name: str, value: str, low: int, high: int | None = None) -> int:
@@ -188,7 +207,7 @@ def _json(value) -> Answer:
 
 def health(depot, values, given) -> Answer:
     api.about(depot)
-    return Answer(204)
+    return Answer(204, headers={HEADER: VERSION})
 
 
 def about(depot, values, given) -> Answer:
@@ -255,6 +274,8 @@ def matches(depot, values, given) -> Answer:
         _selectors(one)
         if not isinstance(one.get("pieced", False), bool):
             raise Problem("invalid", "pieced is true or false")
+    if sum(len(one["selectors"]) for one in asked) > PASSAGES:
+        raise Problem("too_large", f"a request looks for at most {PASSAGES} passages, in all its texts together")
     return _json([api.matched(depot, one["id"], one["revision"], one["selectors"], one.get("pieced", False))
                   for one in asked])
 

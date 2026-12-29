@@ -6,6 +6,11 @@ told: a caller sees an answer cut short as such. A caller of HTTP/1.0 reads
 until the connection closes. Whatever fails before the first byte is sent is
 answered as a problem; past it, the connection is closed.
 
+The work of a request stops when its caller leaves, and when it lasts:
+its answer begins before the request's deadline, else it is a problem, and
+once begun it goes on while the caller takes at least RATE bytes of content
+a second on average, whatever its length.
+
 An answer is compressed with zstd when the request's Accept-Encoding allows
 it. None is kept by a cache on the way: an erasure may cut a text at any
 time.
@@ -13,13 +18,18 @@ time.
 
 import itertools
 import json
+import select
 import socket
+import threading
 import traceback
 from collections.abc import Iterable, Iterator
 from compression import zstd
 from email.utils import formatdate
 from http import HTTPStatus
 
+import apsw
+
+from depot import stopping
 from depot.lines import ERROR, say
 from depot.parts import NoPart
 
@@ -27,7 +37,10 @@ from .routes import STATUSES, Answer, Asked, Problem, answer, problem_of
 
 GATHERED = 1 << 20  # bytes sent at once, and the most of an answer made before its first byte is sent
 SEND = 100  # seconds a caller may take to accept GATHERED bytes
+RATE = 64 << 10  # bytes of content a second a caller takes at least, on average, once its answer began
+LEFT = 0  # the status told for a caller that went away, which got no answer
 LEVEL = 1  # the zstd level: the network is faster than a higher one
+starved = threading.Event()  # set once an allocation failed in this process: it is worth replacing
 AGAIN = 3  # times a read an erasure cut is made again before its first byte is sent
 
 
@@ -35,8 +48,36 @@ def respond(depot: str, connection: socket.socket, asked: Asked) -> tuple[int, b
     """Answer the request over the depot at that address: (the answer's
     status, whether the connection can carry another request)."""
     connection.settimeout(SEND)
+    limit = stopping.Limit(asked.deadline, lambda: left_by_its_caller(connection))
+    with stopping.limited(limit):
+        return _answered(depot, connection, asked, limit)
+
+
+def left_by_its_caller(connection: socket.socket) -> bool:
+    """Whether the caller closed the connection, or its side of it."""
+    try:
+        if hasattr(select, "poll"):
+            looked = select.poll()
+            looked.register(connection, select.POLLIN)
+            if not looked.poll(0):
+                return False
+        elif not select.select([connection], [], [], 0)[0]:
+            return False
+        connection.setblocking(False)
+        try:
+            return connection.recv(1, socket.MSG_PEEK) == b""
+        finally:
+            connection.settimeout(SEND)
+    except BlockingIOError:
+        return False
+    except (OSError, ValueError):
+        return True
+
+
+def _answered(depot: str, connection: socket.socket, asked: Asked, limit: stopping.Limit) -> tuple[int, bool]:
     for left in reversed(range(AGAIN)):
         try:
+            stopping.check()  # it may have waited long for a worker, or its caller left meanwhile
             found = answer(depot, asked)
             blocks = _blocks(found.chunks)
             first = list(itertools.islice(blocks, 2))
@@ -44,13 +85,22 @@ def respond(depot: str, connection: socket.socket, asked: Asked) -> tuple[int, b
             if left:
                 continue
             return refuse(connection, asked, Problem("unavailable", "an erasure is cutting these texts: ask again"))
+        except (MemoryError, apsw.NoMemError):
+            starved.set()
+            return refuse(connection, asked, Problem("too_large", "the answer takes more memory than a request may: "
+                                                                  "ask for less at once, or again later"))
         except Exception as error:
+            if limit.reason == stopping.GONE:
+                return LEFT, False
+            if limit.reason == stopping.LATE:
+                return refuse(connection, asked, Problem("timeout", "the answer took too long to begin: ask for less "
+                                                                    "at once, or again when a listing was asked"))
             problem = problem_of(error)
             if problem is None:
                 say(traceback.format_exc().rstrip(), ERROR)
                 problem = Problem("internal", "the depot failed: its log says why")
             return refuse(connection, asked, problem)
-        return found.status, _send(connection, asked, found, first, blocks)
+        return found.status, _send(connection, asked, found, first, _paced(blocks, limit))
 
 
 def refuse(connection: socket.socket, asked: Asked, problem: Problem) -> tuple[int, bool]:
@@ -65,6 +115,7 @@ def _send(connection, asked: Asked, found: Answer, first: list[bytes], rest: Ite
     whole = len(first) < 2  # everything was made already
     lines = [f"HTTP/1.1 {found.status} {HTTPStatus(found.status).phrase}", f"Date: {formatdate(usegmt=True)}",
              "Cache-Control: no-store"]
+    lines += [f"{name}: {value}" for name, value in found.headers.items()]
     blocks: Iterable[bytes] = itertools.chain(first, rest)
     if found.kind is not None:
         lines.append(f"Content-Type: {found.kind}")
@@ -92,10 +143,23 @@ def _send(connection, asked: Asked, found: Answer, first: list[bytes], rest: Ite
         if not isinstance(error, (ConnectionError, TimeoutError)):  # the caller went away or stopped reading
             say(traceback.format_exc().rstrip(), ERROR)
         return False
-    except Exception:
-        say(traceback.format_exc().rstrip(), ERROR)
+    except Exception as error:
+        if isinstance(error, (MemoryError, apsw.NoMemError)):
+            starved.set()
+        limit = stopping.current()
+        if limit is None or limit.reason is None:  # not stopped: it failed
+            say(traceback.format_exc().rstrip(), ERROR)
         return False
     return not close
+
+
+def _paced(blocks: Iterator[bytes], limit: stopping.Limit) -> Iterator[bytes]:
+    """The same blocks, the deadline moved with each one the caller took, so that a long answer goes on while its
+    caller reads it at RATE."""
+    for block in blocks:
+        stopping.check()
+        yield block
+        limit.deadline += len(block) / RATE
 
 
 def zstd_allowed(encodings: str) -> bool:

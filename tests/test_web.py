@@ -14,7 +14,8 @@ from depot.filters import LISTED, SCANNED
 from depot.schema import FORMAT
 from depot_app import main
 from depot_app.shared import CONFIRMATION, REQUIREMENTS
-from depot_app.web import readers, translations
+from depot_app import readers
+from depot_app.web import translations
 from depot_app.jobs import Jobs, work_folder
 from depot_app.web.routes import STATUSES, routes
 from depot_app.web.server import Route, make_server
@@ -293,7 +294,7 @@ def test_the_web_command_serves_the_depot_its_setting_names(tmp_path, monkeypatc
         def server_close(self):
             pass
 
-    def made(found, static, port, host, workers):
+    def made(found, static, port, host, *rest):
         served.append(({route.pattern for route in found}, port, host))
         return Stopped()
 

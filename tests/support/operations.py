@@ -4,7 +4,7 @@ operation by name, from this folder, which conftest.py puts on the path."""
 import time
 from pathlib import Path
 
-from depot import Declaration
+from depot import Declaration, NewText
 
 ME = Declaration("Ada Lovelace", "ada@example.org", True)
 
@@ -37,3 +37,36 @@ def written_once(depot, text: str, *, progress) -> dict:
     """A write job: the text admitted."""
     decision, texts, _ = depot.decide("admitted", f"id = '{text}'", ME)
     return {"texts": texts}
+
+
+def breathing(depot, path: str, *, progress):
+    """A write that leaves a line in the file at path each time it runs."""
+    with open(path, "a") as file:
+        file.write("ran\n")
+    return {}
+
+
+def decided(depot):
+    """Every text admitted."""
+    depot.decide("admitted", "true", ME)
+
+
+def erased(depot):
+    """A passage of the first text asked to be erased, then erased."""
+    first = depot.rows("SELECT min(id) AS id FROM texts")[0]["id"]
+    depot.decide_erasure(depot.ask_erasure("asked", [(first, 0, 3)], ME), "admitted", ME)
+
+
+def snapped(depot):
+    """A snapshot."""
+    depot.create_snapshot()
+
+
+def tagged(depot):
+    """A tag given to every text."""
+    depot.retag("true", ["en"], [], ME)
+
+
+def added(depot):
+    """Three texts added."""
+    depot.add([NewText(text=f"new {n}", licenses=("CC0-1.0",)) for n in range(3)], ME)

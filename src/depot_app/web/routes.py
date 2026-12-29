@@ -13,7 +13,7 @@ An operation on many texts (a decision, a license change, a score, a
 change of tags) takes a selection, never a list of
 ids from the browser: the filter the page shows, the change number the page
 read it at, and the ids the person unticked by hand. The depot matches the
-filter when it writes and leaves out every text changed after that change
+filter right before it writes and leaves out every text changed after that change
 number, and the answer says how many it left out (depot.filters). Such
 an operation runs as a job (depot_app.jobs), in a process of its own, unless it
 writes at most INLINE texts (its filter names at most INLINE ids) and no job of the write lane is
@@ -38,13 +38,12 @@ from depot.filters import Filter, Score
 from depot.kinds import PLAIN
 from depot.schema import ADMITTED, REFUSED, UNDER_REVIEW
 
-from .. import shared
+from .. import readers as limits, shared
 from ..shared import CONFIRMATION, REQUIREMENTS, jsonable
-from . import readers as limits
 from ..dock import DockError
-from ..jobs import Busy, Jobs
+from ..readers import Readers, chosen_by
+from ..jobs import CONDITION, Busy, Jobs
 from .queue import queue_routes
-from .readers import Readers
 from .translations import ModelsUnreachable, translation_routes
 from .server import Request, Route, Stream
 
@@ -120,6 +119,12 @@ def small(selection: dict) -> bool:
     return ids is not None and len(ids) <= INLINE
 
 
+def written_by_hand(selection: dict) -> bool:
+    """Whether what matches the selection's texts holds words a person wrote, a condition or a search, whose reading
+    may take long."""
+    return any((selection["filter"].get(name) or "").strip() for name in ("where", "search"))
+
+
 # The operations a job runs, by name of function, so that a job's process imports them: each takes the depot, its
 # arguments and progress, and gives the JSON answer of its route. left: {reason: how many texts the operation left
 # out for it} (CHANGED_SINCE, and for a decision with leave_blocked, the reasons of Depot.blocked, with leave_same,
@@ -155,11 +160,12 @@ def retag_texts(depot: Depot, selection: Filter, add: list[str], remove: list[st
 
 def routes(depot: Depot, jobs: Jobs) -> list[Route]:
     """Every route over depot; a person's SQL runs in reader processes
-    (depot_app.web.readers), and a write over many texts in a job of jobs,
+    (depot_app.readers), and a write over many texts in a job of jobs,
     whose runner the caller starts."""
     readers = Readers(depot.address)
+    depot.selector = chosen_by(depot, readers)
 
-    def job(title: str, few: bool, operation, *args) -> tuple[int, dict]:
+    def job(title: str, selection: dict, few: bool, operation, *args) -> tuple[int, dict]:
         """Run operation over the depot with args, titled by what it does (the
         Jobs page shows it), in the request when it
         writes few texts and no write job is open (a write waits for a
@@ -170,7 +176,8 @@ def routes(depot: Depot, jobs: Jobs) -> list[Route]:
         if few and not jobs.writing():
             state = jobs.record("write", title, depot, operation, *args)
         else:
-            state = jobs.wait(jobs.add("write", title, operation, *args)["id"], WAIT)
+            lane = CONDITION if written_by_hand(selection) else None
+            state = jobs.wait(jobs.add("write", title, operation, *args, lane=lane)["id"], WAIT)
         if state["state"] in ("refused", "failed", "cancelled"):
             return state["status"] or 409, {"problems": [state["problem"]], "job": state["id"]}
         return 202 if state["state"] in ("queued", "running") else 200, jsonable(state)
@@ -301,7 +308,7 @@ def routes(depot: Depot, jobs: Jobs) -> list[Route]:
         value = None if body.get("remove") else body["value"]
         verb = (f"remove the score {body['name']} from" if value is None
                 else f"set the score {body['name']} to {value:g} on")
-        return job(f"{verb} {subject(body['selection'])}", small(body["selection"]), score_texts,
+        return job(f"{verb} {subject(body['selection'])}", body["selection"], small(body["selection"]), score_texts,
                    selected(body["selection"]), body["name"], value, declared(body))
 
     def tag_words(body) -> str:
@@ -311,7 +318,8 @@ def routes(depot: Depot, jobs: Jobs) -> list[Route]:
 
     @refusals
     def retag_estimate(values, body):
-        return 200, depot.retag_estimate(selected(body["selection"]), body.get("add") or [], body.get("remove") or [])
+        return 200, readers.run("retag_estimate", selected(body["selection"]), body.get("add") or [],
+                                body.get("remove") or [])
 
     @refusals
     def retag(values, body):
@@ -319,12 +327,12 @@ def routes(depot: Depot, jobs: Jobs) -> list[Route]:
         if body.get("confirmed") is not True:
             raise errors.Refused("a change of tags starts only once confirmed (confirmed: true), after its estimate: "
                                  "nothing was written")
-        now = depot.retag_estimate(selected(body["selection"]), add, remove)
+        now = json.loads(readers.run("retag_estimate", selected(body["selection"]), add, remove).data)
         changed = shared.unchanged(body.get("estimate"), now, RETAG_COSTS)
         if changed:
             return 409, {"problems": [f"the estimate changed since it was shown ({'; '.join(changed)}): confirm "
                                       "the new one"], "estimate": now}
-        return job(f"change the tags of {subject(body['selection'])} ({tag_words(body)})",
+        return job(f"change the tags of {subject(body['selection'])} ({tag_words(body)})", body["selection"],
                    now["changed"] <= INLINE, retag_texts, selected(body["selection"]), add, remove, declared(body))
 
     @refusals
@@ -408,7 +416,7 @@ def routes(depot: Depot, jobs: Jobs) -> list[Route]:
     @refusals
     def decide(values, body):
         verb = {ADMITTED: "admit", REFUSED: "refuse", UNDER_REVIEW: "put back under review"}[body["status"]]
-        return job(f"{verb} {subject(body['selection'])}", small(body["selection"]),
+        return job(f"{verb} {subject(body['selection'])}", body["selection"], small(body["selection"]),
                    decide_texts, body["status"], selected(body["selection"]), declared(body), body.get("reason"),
                    body.get("leave_blocked", False), body.get("leave_same", False))
 
@@ -419,8 +427,8 @@ def routes(depot: Depot, jobs: Jobs) -> list[Route]:
 
     @refusals
     def relicense(values, body):
-        return job(f"change the licenses of {subject(body['selection'])}", small(body["selection"]), relicense_texts,
-                   selected(body["selection"]), body["licenses"], declared(body))
+        return job(f"change the licenses of {subject(body['selection'])}", body["selection"], small(body["selection"]),
+                   relicense_texts, selected(body["selection"]), body["licenses"], declared(body))
 
     @refusals
     def latest(values, body):
@@ -922,7 +930,7 @@ def routes(depot: Depot, jobs: Jobs) -> list[Route]:
         Route("POST", "/api/erasures/decisions", decide_erasures, "the same decision, admitted or refused, on each "
               "erasure request named, with an optional public reason, every request checked before any is decided; "
               "each one admitted is carried out at once (depot decide --erasure); nothing is marked on the dock, "
-              "where the freight's next check marks stale the corpora holding a text it cut or removed: whether "
+              "nor on anything made of the texts before: whether "
               "each was carried out, by id",
               body={"type": "object", "required": ["erasures", "status", "declaration"],
                     "properties": {"erasures": IDS, "status": status, "reason": TEXT, "declaration": DECLARATION}},
