@@ -44,7 +44,7 @@ class StandInDock:
                         status, kind, answer = problem("unauthorized", "writing needs a token")
                     else:
                         status, kind, answer = getattr(dock, operation.id)(given, body)
-                    DESCRIBED.check_answer(operation, status, {"Content-Type": kind},
+                    DESCRIBED.check_answer(operation, status, {"Content-Type": kind, "Service-Version": "0.1.0"},
                                            b"" if self.command == "HEAD" else answer)
                 except Apart as error:
                     dock.apart.append(str(error))

@@ -105,6 +105,11 @@ class Description:
         told = answers.get(str(status)) or answers.get("default")
         if told is None:
             raise Apart(f"{operation.id}: the status {status} is not described")
+        for name, header in self.read(told).get("headers", {}).items():
+            if headers.get(name) is not None:
+                self._check(f"{operation.id}: {name}", header["schema"], headers.get(name))
+            elif header.get("required"):
+                raise Apart(f"{operation.id}: {status} comes without {name}")
         content = self.read(told).get("content")
         if content is None:
             if body:

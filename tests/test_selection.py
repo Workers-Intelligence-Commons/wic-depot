@@ -131,6 +131,16 @@ def test_a_condition_that_gives_ids_of_its_own_reaches_only_texts_each_once(make
         "SELECT text FROM text_decisions WHERE decision = ?", (decision,))) == sorted(ids)
 
 
+def test_a_condition_that_gives_ids_without_end_is_refused_before_it_fills_the_disk(make_depot):
+    depot = make_depot("served")
+    [text] = depot.add([NewText(text="a fox", licenses=("CC0-1.0",))], ME)
+    limited(depot)
+    with pytest.raises(BadQuery, match="more ids than the depot has texts"):
+        depot.decide("admitted", "1) UNION ALL SELECT * FROM (WITH RECURSIVE n(i) AS (SELECT '" + text + "' UNION ALL "
+                     "SELECT i FROM n) SELECT i FROM n) WHERE (1", ME)
+    assert depot.show(text)["status"] == "under review"
+
+
 @pytest.mark.parametrize("where", ["1); DELETE FROM about_revisions; --", "id = ", "no_such_column = 1", "",
                                    "1; SELECT 1", "load_extension('x')", "(SELECT 1 FROM temp.chosen)", "\0"])
 def test_a_condition_that_is_none_writes_nothing(make_depot, where):

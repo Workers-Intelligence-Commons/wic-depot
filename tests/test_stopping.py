@@ -2,6 +2,7 @@
 next one. Nothing it started outlives it."""
 
 import json
+import multiprocessing
 import os
 import shutil
 import signal
@@ -13,7 +14,7 @@ import threading
 import pytest
 
 from depot import Depot, NewText
-from depot_app.jobs import Jobs, _lock, _unlock, connected, work_folder
+from depot_app.jobs import Jobs, _lock, _unlock, _work, connected, work_folder
 from cutting import cut
 from operations import ME, added, answered, breathing, decided, erased, made, snapped, tagged
 from running import FOREVER, PERSON, alive, children, running, until
@@ -145,6 +146,23 @@ def test_a_job_whose_process_still_lives_is_not_run_beside_it(make_depot, tmp_pa
     finally:
         again.stop()
     assert list(work_folder(depot.address).glob("*.lock")) == []
+
+
+@pytest.mark.long
+def test_the_process_of_a_job_another_one_still_carries_leaves_it_alone(make_depot, tmp_path):
+    """Two web apps on one depot, the second started while the first one's process began the job."""
+    depot = make_depot("twice")
+    jobs = Jobs(depot.address)
+    job = jobs.add("write", "a write", breathing, str(tmp_path / "beats"))["id"]
+    with connected(jobs.path, write=True) as con:
+        con.execute("UPDATE jobs SET state = 'running' WHERE id = ?", (job,))
+    living = _lock(depot.address, job, 0)
+    late = multiprocessing.get_context("spawn").Process(
+        target=_work, args=(str(jobs.path), depot.address, job, jobs.statuses, 60))
+    late.start()
+    late.join(60)
+    assert late.exitcode == 0 and not (tmp_path / "beats").exists()
+    _unlock(depot.address, job, living)
 
 
 def state(depot) -> str:

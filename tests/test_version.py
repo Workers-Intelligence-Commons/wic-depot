@@ -14,6 +14,7 @@ import yaml
 from depot_app.dock import Dock, DockError, DockOfAnotherVersion, served_by
 from depot_app.dock_client_version import MADE_FOR
 from depot_app.version import VERSION
+from running import running
 from stand_in_dock import TOKEN
 
 ROOT = Path(__file__).parents[1]
@@ -25,6 +26,12 @@ def test_the_version_is_the_same_wherever_it_is_said():
     assert VERSION == written == said
     copied = yaml.safe_load((ROOT / "src" / "depot_app" / "dock.openapi.yaml").read_text())["info"]["version"]
     assert MADE_FOR == copied
+
+
+def test_the_service_says_its_version_when_asked_for_its_health(make_depot, tmp_path):
+    with running(tmp_path, make_depot().address) as service:
+        status, headers, body = service.ask("GET", "/v1/health")
+        assert (status, headers["Service-Version"], body) == (204, VERSION, b"")
 
 
 @pytest.mark.parametrize("made_for, version, served", [
