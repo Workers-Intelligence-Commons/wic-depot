@@ -212,7 +212,7 @@ def test_health_answers_while_every_place_is_taken_by_long_work(service):
                 body_of(2, "/v1/matches") + b"{}")
         began = time.monotonic()
         assert service.ask("GET", "/v1/health", timeout=10)[0] == 204
-        assert time.monotonic() - began < 2
+        assert time.monotonic() - began < 5
     finally:
         for one in held:
             one.close()

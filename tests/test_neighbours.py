@@ -155,6 +155,23 @@ def test_a_part_said_larger_than_any_or_of_no_size_is_refused(neighbour):
             list(Upstream(neighbour(whole(line + b"abc"))).parts([("d-1", b"\1" * 32)]))
 
 
+def test_a_part_said_too_large_is_refused_before_any_of_it_is_waited_for(monkeypatch):
+    monkeypatch.setattr(follow, "TIMEOUT", 15)
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        def serve():
+            connection, _ = server.accept()
+            line = json.dumps({"id": "d-1", "hash": "01" * 32, "change": 1, "size": 1 << 40}).encode() + b"\n"
+            connection.sendall(head() + line)
+            held.append(connection)
+        held = []
+        threading.Thread(target=serve, daemon=True).start()
+        began = time.monotonic()
+        with pytest.raises(UpstreamUnreachable, match="a size no part has"):
+            list(Upstream(f"http://127.0.0.1:{server.getsockname()[1]}").parts([("d-1", b"\1" * 32)]))
+        assert time.monotonic() - began < 10
+        held[0].close()
+
+
 def test_an_upstream_that_stops_during_a_pull_leaves_the_follower_as_it_was_and_the_next_pull_takes_all(
         make_depot, me, serve, neighbour, tmp_path, monkeypatch):
     source = make_depot("source")

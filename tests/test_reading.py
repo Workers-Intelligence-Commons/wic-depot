@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 
+import apsw
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
@@ -17,6 +18,7 @@ from pyroaring import BitMap
 from depot import About, Declaration, Depot, NewText, api
 from depot.schema import LONG
 from depot.snapshots import digest_of
+from depot.stopping import Limit, limited
 from running import received, running
 
 ME = Declaration("Ada Lovelace", "ada@example.org", True)
@@ -188,3 +190,15 @@ def test_readers_among_writers_and_erasures_see_one_moment_each(tmp_path):
             one.join()
     assert wrong == []
     assert depot.rows("SELECT count(*) AS n FROM texts")[0]["n"] == 60 - 10 + 24
+
+
+@pytest.mark.parametrize("deadline, gone", [(0.3, None), (None, lambda: True)])
+def test_one_long_statement_stops_with_the_time_or_the_caller_of_its_read(make_depot, deadline, gone):
+    view = Depot.view(make_depot().address)
+    began = time.monotonic()
+    with limited(Limit(None if deadline is None else began + deadline, gone)) as limit:
+        with pytest.raises(apsw.InterruptError):
+            view.db.query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n LIMIT 300000000) "
+                          "SELECT count(*) FROM n")
+    assert limit.reason is not None and time.monotonic() - began < 10
+    assert view.db.query("SELECT 1 AS one") == [{"one": 1}]  # outside the limit, reads go on
