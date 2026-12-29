@@ -15,7 +15,7 @@ from depot import About, Declaration, Depot, NewText
 from depot.errors import BadQuery, DepotError, NotFound
 from depot.depot import CHANGED_SINCE
 from depot.filters import Filter
-from depot_app.readers import Readers, chosen_by
+from depot_app.readers import chosen_by
 from running import FOREVER, PERSON, running, until
 
 ME = Declaration("Ada Lovelace", "ada@example.org", True)
@@ -104,10 +104,8 @@ def test_a_condition_that_fills_the_memory_ends_its_job_and_nothing_else(make_de
         assert service.json("GET", f"/api/texts/{text}")[0] == 200
 
 
-def limited(depot: Depot) -> Readers:
-    readers = Readers(depot.address, 60)
-    depot.selector = chosen_by(depot, readers)
-    return readers
+def limited(depot: Depot):
+    depot.selector = chosen_by(depot, 60)
 
 
 HOSTILE = [

@@ -41,7 +41,7 @@ from depot import Depot, errors, sizes, snapshots
 
 from .. import shared
 from ..jobs import Busy, Job, Jobs, work_folder
-from .server import Route
+from .asking import Route
 
 LIMIT = 1000  # the texts a page of a snapshot's texts holds at most
 STRIP_TEXTS, STRIP_CHARACTERS = 200, 1_000_000  # the texts and characters a page of the strip holds at most
@@ -225,7 +225,7 @@ def snapshot_routes(depot: Depot, jobs: Jobs, refusals) -> list[Route]:
               "kind, length, bytes, title, tags, licenses; erased, how many numbers the page went past that an "
               "erasure removed whole; after, the id the next page starts after (null after the last)",
               body={"type": "object", "properties": {
-                  "kinds": {"type": ["array", "null"], "items": {"type": "string", "minLength": 1},
+                  "kinds": {"type": ["array", "null"], "maxItems": 10_000, "items": {"type": "string", "minLength": 1},
                             "description": "only texts of these kinds; absent, null or empty: every kind"},
                   "after": {"type": ["string", "null"]},
                   "limit": {"type": "integer", "minimum": 1, "maximum": LIMIT}}},

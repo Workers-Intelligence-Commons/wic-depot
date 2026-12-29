@@ -1,7 +1,9 @@
 """A change of the content of many plain texts (Depot.change_content_many),
-made inside the change's transaction over temporary tables of its
-connection, so its cost in memory stays that of one text whatever the
-number of texts it names.
+made over temporary tables of its connection, so its cost in memory stays
+that of one text whatever the number of texts it names. The lines are read
+and checked, and the new content cut into parts, before the change's
+transaction opens: under the write lock the depot only looks whether a text
+moved meanwhile, and writes what is ready.
 
 A change names each text on one JSON object: {"id": ID, "text": T, "was":
 V}, T the text's new plain text and V, optional, the content version its
@@ -22,7 +24,7 @@ is sent as several.
 """
 
 import json
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import NamedTuple
 
@@ -33,7 +35,8 @@ SHAPE = ('a change is {"id": ID, "text": T, "was": V}: T the new plain text, V t
          'written from, optional')
 MOST = 350_000  # the texts one change names at most
 BATCH = 1000  # the lines written into the temporary table at a time
-TABLES = ("content_changes", "content_now", "rewritten", "rewritten_ids", "rewritten_group")
+READY = ("content_now", "rewritten", "ready_parts", "ready_lists")  # what the checks of a change fill
+TABLES = ("content_changes", *READY, "rewritten_ids", "rewritten_group")
 
 
 class Rewritten(NamedTuple):
@@ -69,6 +72,45 @@ def open_changes(con, changes: str | Path | Iterable[dict]):
     if batch:
         con.executemany("INSERT INTO temp.content_changes VALUES (?, ?, ?)", batch)
     con.execute("CREATE INDEX temp.content_changes_id ON content_changes (id)")
+
+
+def versions(con) -> list[tuple]:
+    """The current and the last content version now of each text the lines name."""
+    return con.execute("SELECT c.id, t.content_version, (SELECT max(v.version) FROM content_lists v WHERE v.id = c.id) "
+                       "FROM temp.content_changes c CROSS JOIN texts_revisions t ON t.id = c.id AND t.latest").fetchall()
+
+
+def clear_ready(con):
+    """The tables the new versions are made ready in, empty."""
+    for name in READY:
+        con.execute(f"DROP TABLE IF EXISTS temp.{name}")
+    con.execute("CREATE TEMP TABLE rewritten (id TEXT PRIMARY KEY, old INTEGER NOT NULL, new INTEGER NOT NULL)")
+    con.execute("CREATE TEMP TABLE ready_parts (id TEXT NOT NULL, hash BLOB NOT NULL, value BLOB NOT NULL, "
+                "PRIMARY KEY (id, hash))")
+    con.execute("CREATE TEMP TABLE ready_lists (id TEXT PRIMARY KEY, version INTEGER NOT NULL, parts TEXT NOT NULL, "
+                "length INTEGER NOT NULL, bytes INTEGER NOT NULL)")
+
+
+def make_ready(con, text: str, old: int, new: int, parts: Iterable[tuple[bytes, int, int, bytes]], listed: Callable):
+    """Keep the new version of a text, in place of its version old, made of
+    parts ((hash, characters, bytes, stored value) each), until
+    write_ready; listed gives the parts' column of content_lists."""
+    found = []
+    for hash_, length, size, stored in parts:
+        found.append((hash_, length, size))
+        con.execute("INSERT OR IGNORE INTO temp.ready_parts VALUES (?, ?, ?)", (text, hash_, stored))
+    con.execute("INSERT INTO temp.ready_lists VALUES (?, ?, ?, ?, ?)",
+                (text, new, listed([(hash_, length) for hash_, length, _ in found]),
+                 sum(length for _, length, _ in found), sum(size for _, _, size in found)))
+    con.execute("INSERT INTO temp.rewritten VALUES (?, ?, ?)", (text, old, new))
+
+
+def write_ready(con, number: int):
+    """Write the versions made ready, at the change number: the parts their texts do not hold yet, then their lists."""
+    con.execute("INSERT INTO parts (id, hash, change, value) SELECT r.id, r.hash, ?, r.value FROM temp.ready_parts r "
+                "WHERE NOT EXISTS (SELECT 1 FROM parts p WHERE p.id = r.id AND p.hash = r.hash)", (number,))
+    con.execute("INSERT INTO content_lists (id, version, change, kind, parts, length, bytes) "
+                f"SELECT id, version, ?, '{PLAIN}', parts, length, bytes FROM temp.ready_lists", (number,))
 
 
 def close(con):

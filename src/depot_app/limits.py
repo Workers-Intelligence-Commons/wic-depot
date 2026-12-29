@@ -9,6 +9,7 @@ no whole number of 1 or more is refused when the service starts
     DEPOT_LISTING_BYTES     the same for the one that makes and keeps the snapshots' listings
     DEPOT_BODY_BYTES        how many bytes the body of a request of the pages holds
     DEPOT_CHOICE_SECONDS    how long the condition of a write over many texts may take to choose them
+    DEPOT_WRITE_SECONDS     how long a request of the pages may write once it began to
     DEPOT_CONNECTIONS       how many connections are open at once
 """
 
@@ -33,6 +34,7 @@ class Limits(NamedTuple):
     listing_bytes: int = max(4 << 30, (machine_memory() or 0) // 2)
     body_bytes: int = 256 << 20
     choice_seconds: int = 600
+    write_seconds: int = 900
     connections: int = 512
 
 

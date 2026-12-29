@@ -18,7 +18,9 @@ from depot_app import readers
 from depot_app.web import translations
 from depot_app.jobs import Jobs, work_folder
 from depot_app.web.routes import STATUSES, routes
-from depot_app.web.server import Route, make_server
+from depot_app.web.asking import Route
+from depot_app.web.pages import Pages
+from depot_app.web.server import make_server
 from depot_app.web.translations import ATTACHMENTS, RECORDS, pairs_of
 from lines import bare
 
@@ -59,8 +61,9 @@ def serve(tmp_path):
     def start(depot):
         jobs = Jobs(depot.address, STATUSES)
         jobs.start()
-        runners.append(jobs)
-        server = make_server(routes(depot, jobs), static)
+        pages = Pages(depot.address, on_job=jobs.wake)
+        runners.extend((jobs, pages))
+        server = make_server(routes(depot, jobs, None), static, pages=pages)
         servers.append(server)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         port = server.server_address[1]

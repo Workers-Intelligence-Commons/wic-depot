@@ -10,6 +10,7 @@ from depot.schema import FORMAT
 from depot_app.jobs import Jobs
 from depot_app.web.routes import routes
 from depot_app.web.server import make_server
+from depot_app.web.pages import Pages
 from lines import bare
 
 ME = ["--name", "Ada Lovelace", "--email", "ada@example.org", "--accept"]
@@ -211,7 +212,8 @@ def test_an_erasure_request_is_decided_by_its_id_and_an_admitted_one_is_carried_
 def test_a_clone_follows_its_upstream_over_its_web_app_and_pulls_what_it_added_and_refuses_changing_it(
         depot, tmp_path, monkeypatch, capsys):
     opened = Depot.open(depot)
-    server = make_server(routes(opened, Jobs(opened.address)), tmp_path)
+    pages = Pages(depot)
+    server = make_server(routes(opened, Jobs(opened.address), None), tmp_path, pages=pages)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     address = f"http://127.0.0.1:{server.server_address[1]}"
     clone = str(tmp_path / "clone.sqlite")
@@ -224,6 +226,7 @@ def test_a_clone_follows_its_upstream_over_its_web_app_and_pulls_what_it_added_a
     finally:
         server.shutdown()
         server.server_close()
+        pages.stop()
     assert Depot.open(clone).sql("SELECT text FROM texts") == [{"text": "added upstream later"}]
     assert Depot.open(clone).upstream() == address
     change = Depot.open(clone).change()

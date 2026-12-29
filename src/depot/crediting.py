@@ -1,6 +1,8 @@
 """A change of the credits of many texts (Depot.edit_credits_many), made
-inside the change's transaction over temporary tables of its connection, so
-its cost in memory stays the same whatever the number of texts it names.
+over temporary tables of its connection, so its cost in memory stays the same
+whatever the number of texts it names. The lines are read and checked before
+the change's transaction opens; the rules across texts, which read the depot,
+are queries of that transaction.
 
 A change names each text on one JSON object: {"id": ID, "title": T,
 "authors": [A], "tags": [T], "address": A, "notice": N}, each credit
@@ -28,6 +30,7 @@ the title index takes the old titles out and puts the new ones in
 (depot.titles).
 """
 
+import contextlib
 import json
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
@@ -62,6 +65,16 @@ def open_changes(con, changes: str | Path | Iterable[dict]):
     if batch:
         con.executemany("INSERT INTO temp.credit_changes VALUES (?, ?, ?)", batch)
     con.execute("CREATE INDEX temp.credit_changes_id ON credit_changes (id)")
+
+
+@contextlib.contextmanager
+def opened(con, changes: str | Path | Iterable[dict]) -> Iterator[None]:
+    """open_changes, before the write that reads what it fills, and close once the block ends."""
+    try:
+        open_changes(con, changes)
+        yield
+    finally:
+        close(con)
 
 
 def close(con):

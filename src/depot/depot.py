@@ -460,6 +460,36 @@ class _Moved(Exception):
     """Raised inside a write whose depot changed since its texts were chosen: it rolls back, and they are chosen again."""
 
 
+class _Cuts:
+    """What erasures leave of the texts they reach, made before the write
+    that carries them out: lists, (its parts [(hash, characters)], its
+    characters, its bytes) of each content version cut, by (text, version);
+    quoted, the content of each one that is a conversation's; removed, the
+    texts that go whole. The new parts are kept in the temporary table
+    cut_parts of the writing connection con (Depot._open_cuts); without
+    con, they are made and forgotten."""
+
+    def __init__(self, con=None):
+        self.con = con
+        self.lists: dict[tuple[str, int], tuple[list, int, int]] = {}
+        self.quoted: dict[tuple[str, int], dict] = {}
+        self.removed: set[str] = set()
+
+    def keep(self, text: str, part):
+        if self.con is not None:
+            self.con.execute("INSERT OR IGNORE INTO temp.cut_parts VALUES (?, ?, ?)",
+                             (text, part.hash, pack(part.value)))
+
+    def parts(self, row: dict) -> list[dict]:
+        """The parts of a row of content_lists, as the cuts left it."""
+        made = self.lists.get((row["id"], row["version"]))
+        return row["parts"] if made is None else [{"hash": hash_, "length": length} for hash_, length in made[0]]
+
+    def reader(self, depot: "Depot") -> Reader:
+        """A reader of the depot's parts and of those the cuts made."""
+        return depot.reader() if self.con is None else Reader(lambda: self.con, None, "temp.cut_parts")
+
+
 class _Nothing(Exception):
     """Raised inside a write that ends with nothing to write: the write
     rolls back and the operation answers value."""
@@ -1409,14 +1439,20 @@ class Depot:
         made by declaration: their new ids, in order."""
         if not texts:
             raise Refused("nothing to add")
-        with self._write("add") as (con, number):
-            held_licenses = {one for (one,) in con.execute("SELECT id FROM licenses")}
-            held_kinds = dict(con.execute("SELECT id, schema FROM kinds").fetchall())
-            for one in texts:
-                _check_text(one, held_licenses, held_kinds)
-                if one.kind == "conversation":
-                    self._check_quotes(one.content)
-                    self._check_links(one.content)
+        reader = self.db.reader()  # a license and a kind the depot holds stay as they are
+        held_licenses = {one for (one,) in reader.execute("SELECT id FROM licenses")}
+        held_kinds = dict(reader.execute("SELECT id, schema FROM kinds").fetchall())
+        for one in texts:
+            _check_text(one, held_licenses, held_kinds)
+        named = [json.loads(one.content) if one.kind == "conversation" else None for one in texts]
+        conversations = [one for one in named if one is not None]
+        ready = [self._ready(one.text if one.kind == PLAIN else one.content) for one in texts]
+
+        def check():
+            for one in conversations:
+                self._check_quotes(one)
+                self._check_links(one)
+        with self._checked("add", lambda: self._read_by(conversations), check) as (con, number, _):
             decision = self._decision(con, number, UNDER_REVIEW, declaration)
             first = self._take(con, "texts", len(texts))
             notices, new_texts = {}, []
@@ -1424,7 +1460,7 @@ class Depot:
                 text_id = self._id(first + at)
                 notice = None if one.notice is None else self._notice(con, number, one.notice, notices)
                 (sized,) = self._store(con, number, [{"id": text_id, "version": 1, "kind": one.kind,
-                                                      "source": one.text if one.kind == PLAIN else one.content}])
+                                                      "parts": ready[at], "conversation": named[at]}])
                 new_texts.append({**dict(zip(SIZES, sized)), "id": text_id, "revision": 1, "change": number, "latest": 1,
                                   "licenses": _json(list(one.licenses)), "notice": notice, "title": one.title,
                                   "authors": None if one.authors is None else _json(list(one.authors)),
@@ -1445,13 +1481,52 @@ class Depot:
             counts.enlist(con, "temp.chosen", counts.LISTED)
             return added
 
-    def _check_quotes(self, content: str):
+    @contextmanager
+    def _checked(self, kind: str, seen: Callable[[], object], check: Callable[[], object]
+                 ) -> Iterator[tuple[apsw.Connection, int, object]]:
+        """One change of that kind whose checks are made before it, never
+        while it holds the write lock, since how long they take depends on
+        what they are given: (the writer connection, the change number, what
+        check gave). seen gives what the depot holds of what the checks read,
+        in a short read; when it moved between the checks and the write,
+        they are made again, at most CHOICES times, then the change is
+        refused."""
+        for _ in range(CHOICES):
+            before = seen()
+            made = check()
+            try:
+                with self._write(kind) as (con, number):
+                    if seen() != before:
+                        raise _Moved
+                    yield con, number, made
+                return
+            except _Moved:
+                continue
+        raise Refused("the texts this change reads kept changing while it was checked: send it again")
+
+    def _read_by(self, conversations: list[dict]) -> list[tuple]:
+        """The content version now of each text the conversations quote, and each conversation they name."""
+        read = {one for conversation in conversations for one in (*quotes.quoted(conversation), *_linked(conversation))}
+        return self.db.reader().execute(
+            "SELECT id, content_version FROM texts_revisions WHERE latest AND id IN (SELECT value FROM json_each(?)) "
+            "ORDER BY id", (_json(sorted(read)),)).fetchall()
+
+    @staticmethod
+    def _ready(source: Source) -> Iterable[tuple[bytes, int, int, bytes]]:
+        """The parts of a new content as the depot stores them, (hash, characters, bytes, stored value) each: made
+        before the write for a text in memory, as it is read for a file."""
+        made = ((one.hash, one.length, one.bytes, pack(one.value)) for one in parted(source))
+        return list(made) if isinstance(source, str) else made
+
+    def _check_quotes(self, content: dict):
         """BadContent unless each excerpt of the conversation whose content
-        is given (JSON text that matches its kind) quotes a plain text of the
+        is given (a value that matches its kind) quotes a plain text of the
         depot whose current content version matches its selector at exactly
         one place (depot.quotes), read as its parts."""
-        for block in quotes.excerpts(json.loads(content)):
-            source, selector = block["source"], block["selector"]
+        by_source = {}
+        for block in quotes.excerpts(content):
+            by_source.setdefault(block["source"], []).append(block["selector"])
+        for source, selectors in by_source.items():
             found = self._rows(f"SELECT c.kind, c.parts FROM texts_revisions t {CONTENT_JOIN} "
                                "WHERE t.latest AND t.id = ?", (source,))
             if not found:
@@ -1459,22 +1534,23 @@ class Depot:
             if found[0]["kind"] != PLAIN:
                 raise BadContent(f"an excerpt quotes {source}, an item of kind {found[0]['kind']}: an excerpt "
                                  "quotes a plain text")
-            if not selector["exact"]:
+            if not all(selector["exact"] for selector in selectors):
                 raise BadContent(f"an excerpt of {source} quotes no character: its exact is the passage")
-            places = quotes.find(Parted(self.reader(), source, found[0]["parts"]), selector)
-            if len(places) != 1:
+            places = next((one for one in quotes.find_each(Parted(self.reader(), source, found[0]["parts"]), selectors)
+                           if len(one) != 1), None)
+            if places is not None:
                 raise BadContent(f"an excerpt of {source} matches {'no place' if not places else 'more than one place'}"
                                  " of its current content: its exact, with its prefix and suffix, picks one passage")
 
-    def _check_links(self, content: str, held: str | None = None):
+    def _check_links(self, content: dict, held: dict | None = None):
         """BadContent unless each tool result of the conversation whose
-        content is given (JSON text that matches its kind) that names the
+        content is given (a value that matches its kind) that names the
         conversation of its sub-agent names a conversation of the depot; a
-        name the conversation's content held already (held, the JSON text
-        of the version it changes) is kept as it is, so a sub-agent's
+        name the conversation's content held already (held, that of the
+        version it changes) is kept as it is, so a sub-agent's
         conversation erased since leaves the name standing."""
-        kept = set() if held is None else set(_linked(json.loads(held)))
-        for linked in dict.fromkeys(_linked(json.loads(content))):
+        kept = set() if held is None else set(_linked(held))
+        for linked in dict.fromkeys(_linked(content)):
             if linked in kept:
                 continue
             found = self._rows(f"SELECT c.kind FROM texts_revisions t {CONTENT_JOIN} WHERE t.latest AND t.id = ?",
@@ -1642,6 +1718,10 @@ class Depot:
             if not changed_lists:
                 raise _Nothing(([], skipped))
             stage("writing the new revisions")
+            con.execute("DROP TABLE IF EXISTS temp.by_licenses")
+            con.execute("CREATE TEMP TABLE by_licenses AS SELECT t.licenses, c.id FROM temp.chosen c "
+                        "CROSS JOIN texts_revisions t ON t.id = c.id AND t.latest")
+            con.execute("CREATE INDEX temp.by_licenses_licenses ON by_licenses (licenses)")
             changed = []
             with counts.changing(con, "temp.chosen",
                                  (counts.STATUS, counts.LICENSE, *counts.BY_STATUS)):
@@ -1650,8 +1730,7 @@ class Depot:
                                               policy.license_change(json.loads(old), new), checked=False)
                     con.execute("CREATE TEMP TABLE IF NOT EXISTS grouped (id TEXT PRIMARY KEY)")
                     con.execute("DELETE FROM temp.grouped")
-                    con.execute("INSERT INTO temp.grouped SELECT c.id FROM temp.chosen c CROSS JOIN texts_revisions t "
-                                "ON t.id = c.id AND t.latest WHERE t.licenses = ?", (old,))
+                    con.execute("INSERT INTO temp.grouped SELECT id FROM temp.by_licenses WHERE licenses = ?", (old,))
                     self._revise(con, "texts_revisions", "SELECT id FROM temp.grouped", number,
                                  {"licenses": ":licenses", "status": f"'{UNDER_REVIEW}'"}, {"licenses": _json(new)})
                     self._link(con, decision, number, "grouped")
@@ -1681,45 +1760,69 @@ class Depot:
         than the text's (to change kind, add a new text), and when the new
         content holds a passage an erasure removed from this text (matched
         by its public hash)."""
-        with self._write("content") as (con, number):
-            found = self._rows(f"SELECT c.kind, t.content_version, c.parts FROM texts_revisions t {CONTENT_JOIN} "
-                               "WHERE t.latest AND t.id = ?", (text,))
-            if not found:
-                raise NotFound(f"no text {text}")
-            self._refuse_upstream("texts", [text])
-            row = found[0]
-            if kind is not None and kind != row["kind"]:
-                raise Refused(f"{text} is a text of kind {row['kind']}, and a text's kind is fixed when it is made: "
-                              f"to have it as a text of kind {kind}, add a new text")
-            erased = self._erased_by_text().get(text, [])
-            if row["kind"] == PLAIN:
-                if not isinstance(plain, (str, FileText)) or content is not None:
-                    raise Refused("a plain text's new content is its text, with no item content")
-                if not _new_plain(text, plain, [(one["hash"], one["length"]) for one in row["parts"]], erased):
-                    raise _Nothing(None)
-            else:
-                if not isinstance(content, str) or plain is not None:
-                    raise Refused("an item's new content is its content as JSON text, with no plain text")
-                schema = self._one("SELECT schema FROM kinds WHERE id = ?", (row["kind"],))
-                kinds.check_content(row["kind"], schema, content)
-                held = self.content(text, row["content_version"])
-                if _same_json(content, held):
-                    raise _Nothing(None)
-                if row["kind"] == "conversation":
-                    self._check_quotes(content)
-                    self._check_links(content, held)
-                _refuse_erased(text, erasure.strings_of(json.loads(content)), erased)
+        of = self._takes_content(text, plain, content, kind)  # a text's kind and what a kind takes stay as they are
+        new = None if of == PLAIN else json.loads(content)
+        quoting = [new] if of == "conversation" else []
+
+        def seen():
+            return (self.db.reader().execute(
+                "SELECT t.content_version, (SELECT max(version) FROM content_lists WHERE id = t.id) FROM texts_revisions t "
+                "WHERE t.latest AND t.id = ?", (text,)).fetchall(),
+                self._one("SELECT count(*) FROM erasures WHERE erased IS NOT NULL"), self._read_by(quoting))
+
+        with self._checked("content", seen, lambda: self._new_content(text, plain, content, new)) as (
+                con, number, (row, ready)):
             version = self._one("SELECT max(version) FROM content_lists WHERE id = ?", (text,)) + 1
             decision = self._decision(con, number, UNDER_REVIEW, declaration,
                                       policy.content_change(row["content_version"], version), checked=False)
-            self._store(con, number, [{"id": text, "version": version, "kind": row["kind"],
-                                       "source": plain if row["kind"] == PLAIN else content}])
+            self._store(con, number, [{"id": text, "version": version, "kind": row["kind"], "parts": ready,
+                                       "conversation": new if of == "conversation" else None}])
             self._choose(con, [text])
             with counts.changing(con, "temp.chosen", (counts.STATUS, *counts.BY_STATUS)):
                 self._revise(con, "texts_revisions", [text], number,
                              {**NEW_VERSION, "status": f"'{UNDER_REVIEW}'"}, {"version": version}, NEW_VERSION_JOIN)
             self._link(con, decision, number)
             return decision, version
+
+    def _takes_content(self, text: str, plain: Source | None, content: str | None, kind: str | None) -> str:
+        """The kind of the text, whose new content is of the shape that kind takes: refused as change_content says."""
+        found = self._rows(f"SELECT c.kind FROM texts_revisions t {CONTENT_JOIN} WHERE t.latest AND t.id = ?", (text,))
+        if not found:
+            raise NotFound(f"no text {text}")
+        self._refuse_upstream("texts", [text])
+        of = found[0]["kind"]
+        if kind is not None and kind != of:
+            raise Refused(f"{text} is a text of kind {of}, and a text's kind is fixed when it is made: "
+                          f"to have it as a text of kind {kind}, add a new text")
+        if of == PLAIN:
+            if not isinstance(plain, (str, FileText)) or content is not None:
+                raise Refused("a plain text's new content is its text, with no item content")
+            return of
+        if not isinstance(content, str) or plain is not None:
+            raise Refused("an item's new content is its content as JSON text, with no plain text")
+        kinds.check_content(of, self._one("SELECT schema FROM kinds WHERE id = ?", (of,)), content)
+        return of
+
+    def _new_content(self, text: str, plain: Source | None, content: str | None, new) -> tuple[dict, Iterable[tuple]]:
+        """What change_content checks against the text as it is: (its kind and content version, the parts of its new
+        content, _ready); _Nothing when that is its content already."""
+        found = self._rows(f"SELECT c.kind, t.content_version, c.parts FROM texts_revisions t {CONTENT_JOIN} "
+                           "WHERE t.latest AND t.id = ?", (text,))
+        if not found:
+            raise NotFound(f"no text {text}")
+        row, erased = found[0], self._erased_by_text().get(text, [])
+        if row["kind"] == PLAIN:
+            if not _new_plain(text, plain, [(one["hash"], one["length"]) for one in row["parts"]], erased):
+                raise _Nothing(None)
+            return row, self._ready(plain)
+        held = self.content(text, row["content_version"])
+        if _same_json(content, held):
+            raise _Nothing(None)
+        if row["kind"] == "conversation":
+            self._check_quotes(new)
+            self._check_links(new, json.loads(held))
+        _refuse_erased(text, erasure.strings_of(new), erased)
+        return row, self._ready(content)
 
     def change_content_many(self, changes: str | Path | list[dict], declaration: Declaration) -> rewriting.Rewritten:
         """Change the content of many plain texts at once, each as
@@ -1743,55 +1846,66 @@ class Depot:
         rewriting.MOST lines, a text named twice, an item, a new content
         that holds a passage an erasure removed from its text, or when no
         text would change."""
-        with self._write("content") as (con, number):
+        def seen():
+            return self._one("SELECT count(*) FROM erasures WHERE erased IS NOT NULL"), rewriting.versions(con)
+
+        def check() -> tuple[int, int]:
+            """The new versions made ready in temporary tables: how many texts have that content already, how many are
+            at another version than their line's was."""
+            total, theirs = rewriting.check(con, self.upstream_sql(), NAMED)
+            if total:
+                self._refuse_upstream("texts", theirs, total=total)
+            erased = self._erased_by_text()
+            rewriting.clear_ready(con)
+            unchanged = stale = 0
+            for text, plain, was, version, parts, last in rewriting.current(con):
+                if was is not None and was != version:
+                    stale += 1
+                elif not _new_plain(text, plain, parts, erased.get(text, [])):
+                    unchanged += 1
+                else:
+                    rewriting.make_ready(con, text, version, last + 1, self._ready(plain), _parts_json)
+            return unchanged, stale
+        with self.db.alone() as con:
             try:
                 rewriting.open_changes(con, changes)
-                total, theirs = rewriting.check(con, self.upstream_sql(), NAMED)
-                if total:
-                    self._refuse_upstream("texts", theirs, total=total)
-                erased = self._erased_by_text()
-                con.execute("CREATE TEMP TABLE rewritten (id TEXT PRIMARY KEY, old INTEGER NOT NULL, "
-                            "new INTEGER NOT NULL)")
-                unchanged = stale = 0
-                for text, plain, was, version, parts, last in rewriting.current(con):
-                    if was is not None and was != version:
-                        stale += 1
-                    elif not _new_plain(text, plain, parts, erased.get(text, [])):
-                        unchanged += 1
-                    else:
-                        self._store(con, number, [{"id": text, "version": last + 1, "kind": PLAIN,
-                                                   "source": plain}])
-                        con.execute("INSERT INTO temp.rewritten VALUES (?, ?, ?)", (text, version, last + 1))
-                stale_ids = [one for (one,) in con.execute(
-                    "SELECT c.id FROM temp.content_changes c JOIN temp.content_now n ON n.id = c.id "
-                    f"WHERE c.was IS NOT NULL AND c.was != n.version ORDER BY {ids.order_sql('c.id')} LIMIT {NAMED}")]
-                pairs = con.execute(f"SELECT old, new FROM temp.rewritten GROUP BY old, new "
-                                    f"ORDER BY min({ids.order_sql('id')})").fetchall()
-                if not pairs:
-                    raise Refused(f"no text named changes: {unchanged:,} have that content already, and {stale:,} "
-                                  "a content version other than the one their line's was names")
-                con.execute("CREATE TEMP TABLE rewritten_ids (id TEXT PRIMARY KEY)")
-                con.execute("INSERT INTO temp.rewritten_ids SELECT id FROM temp.rewritten")
-                con.execute("CREATE TEMP TABLE rewritten_group (id TEXT PRIMARY KEY)")
-                decisions = []
-                with counts.changing(con, "temp.rewritten_ids",
-                                     (counts.STATUS, *counts.BY_STATUS)):
-                    for old, new in pairs:
-                        reason = policy.content_change(old, new)
-                        decision = self._decision(con, number, UNDER_REVIEW, declaration, reason, checked=False)
-                        con.execute("DELETE FROM temp.rewritten_group")
-                        con.execute("INSERT INTO temp.rewritten_group SELECT id FROM temp.rewritten "
-                                    "WHERE old = ? AND new = ?", (old, new))
-                        self._revise(con, "texts_revisions", "SELECT id FROM temp.rewritten_group", number,
-                                     {**NEW_VERSION, "status": f"'{UNDER_REVIEW}'"}, {"version": new},
-                                     NEW_VERSION_JOIN)
-                        self._link(con, decision, number, "rewritten_group")
-                        decisions.append((decision, reason, con.execute(
-                            "SELECT count(*) FROM temp.rewritten_group").fetchall()[0][0]))
-                changed = sum(count for _, _, count in decisions)
+                with self._checked("content", seen, check) as (con, number, (unchanged, stale)):
+                    return self._rewritten(con, number, declaration, unchanged, stale)
             finally:
                 rewriting.close(con)
-            return rewriting.Rewritten(decisions, changed, unchanged, stale, stale_ids)
+
+    def _rewritten(self, con, number: int, declaration: Declaration, unchanged: int, stale: int
+                   ) -> rewriting.Rewritten:
+        """The write of change_content_many, once its new versions are ready."""
+        rewriting.write_ready(con, number)
+        stale_ids = [one for (one,) in con.execute(
+            "SELECT c.id FROM temp.content_changes c JOIN temp.content_now n ON n.id = c.id "
+            f"WHERE c.was IS NOT NULL AND c.was != n.version ORDER BY {ids.order_sql('c.id')} LIMIT {NAMED}")]
+        pairs = con.execute(f"SELECT old, new FROM temp.rewritten GROUP BY old, new "
+                            f"ORDER BY min({ids.order_sql('id')})").fetchall()
+        if not pairs:
+            raise Refused(f"no text named changes: {unchanged:,} have that content already, and {stale:,} "
+                          "a content version other than the one their line's was names")
+        con.execute("CREATE TEMP TABLE rewritten_ids (id TEXT PRIMARY KEY)")
+        con.execute("INSERT INTO temp.rewritten_ids SELECT id FROM temp.rewritten")
+        con.execute("CREATE TEMP TABLE rewritten_group (id TEXT PRIMARY KEY)")
+        decisions = []
+        with counts.changing(con, "temp.rewritten_ids",
+                             (counts.STATUS, *counts.BY_STATUS)):
+            for old, new in pairs:
+                reason = policy.content_change(old, new)
+                decision = self._decision(con, number, UNDER_REVIEW, declaration, reason, checked=False)
+                con.execute("DELETE FROM temp.rewritten_group")
+                con.execute("INSERT INTO temp.rewritten_group SELECT id FROM temp.rewritten "
+                            "WHERE old = ? AND new = ?", (old, new))
+                self._revise(con, "texts_revisions", "SELECT id FROM temp.rewritten_group", number,
+                             {**NEW_VERSION, "status": f"'{UNDER_REVIEW}'"}, {"version": new},
+                             NEW_VERSION_JOIN)
+                self._link(con, decision, number, "rewritten_group")
+                decisions.append((decision, reason, con.execute(
+                    "SELECT count(*) FROM temp.rewritten_group").fetchall()[0][0]))
+        changed = sum(count for _, _, count in decisions)
+        return rewriting.Rewritten(decisions, changed, unchanged, stale, stale_ids)
 
     def edit_credits(self, text: str, changes: dict, declaration: Declaration) -> tuple[str, str]:
         """Change credits of a text as a new revision, its id kept: changes
@@ -1873,32 +1987,28 @@ class Depot:
         upstream owns; Refused for changes that are not JSON lines of that
         shape, more than crediting.MOST lines, a text named twice, or when
         no text would change."""
-        with self._write("credits") as (con, number):
-            try:
-                crediting.open_changes(con, changes)
-                total, theirs = crediting.check(con, self.upstream_sql(), NAMED)
-                if total:
-                    self._refuse_upstream("texts", theirs, total=total)
-                made = {}
-                changed, left_out, names = crediting.credit(con, lambda text: self._notice(con, number, text, made))
-                if not changed:
-                    raise Refused("no text named changes: each one's credits are those already, or no longer the "
-                                  "values its line's was names")
-                reason = policy.credits_change(names)
-                decision = self._decision(con, number, UNDER_REVIEW, declaration, reason, checked=False)
-                con.execute("CREATE TEMP TABLE credited_ids (id TEXT PRIMARY KEY)")
-                con.execute("INSERT INTO temp.credited_ids SELECT id FROM temp.credited")
-                with counts.changing(con, "temp.credited_ids", _credited(names)):
-                    revised = [name for name in CREDITS if name != "tags"]
-                    if any(name in revised for name in names):
-                        self._revise(con, "texts_revisions", "SELECT id FROM temp.credited WHERE revised", number,
-                                     {name: f"s.{name}" for name in revised},
-                                     joined="JOIN temp.credited s ON s.id = t.id")
-                    if "tags" in names:
-                        taggings.put(con, number, "SELECT id, tags FROM temp.credited")
-                self._link(con, decision, number, "credited_ids")
-            finally:
-                crediting.close(con)
+        with self.db.alone() as con, crediting.opened(con, changes), self._write("credits") as (con, number):
+            total, theirs = crediting.check(con, self.upstream_sql(), NAMED)
+            if total:
+                self._refuse_upstream("texts", theirs, total=total)
+            made = {}
+            changed, left_out, names = crediting.credit(con, lambda text: self._notice(con, number, text, made))
+            if not changed:
+                raise Refused("no text named changes: each one's credits are those already, or no longer the "
+                              "values its line's was names")
+            reason = policy.credits_change(names)
+            decision = self._decision(con, number, UNDER_REVIEW, declaration, reason, checked=False)
+            con.execute("CREATE TEMP TABLE credited_ids (id TEXT PRIMARY KEY)")
+            con.execute("INSERT INTO temp.credited_ids SELECT id FROM temp.credited")
+            with counts.changing(con, "temp.credited_ids", _credited(names)):
+                revised = [name for name in CREDITS if name != "tags"]
+                if any(name in revised for name in names):
+                    self._revise(con, "texts_revisions", "SELECT id FROM temp.credited WHERE revised", number,
+                                 {name: f"s.{name}" for name in revised},
+                                 joined="JOIN temp.credited s ON s.id = t.id")
+                if "tags" in names:
+                    taggings.put(con, number, "SELECT id, tags FROM temp.credited")
+            self._link(con, decision, number, "credited_ids")
             return decision, reason, changed, left_out
 
     def edit_scores(self, changes: str | Path | list[dict], declaration: Declaration) -> tuple[str, str, int, int]:
@@ -1924,25 +2034,21 @@ class Depot:
         both set and removed or set twice, an empty name, a value that is
         not a finite number, a content version the text does not have, or
         when no text would change."""
-        with self._write("scores") as (con, number):
-            try:
-                scoring.open_changes(con, changes)
-                total, theirs = scoring.check(con, self.upstream_sql(), NAMED)
-                if total:
-                    self._refuse_upstream("texts", theirs, total=total)
-                changed, left_out, set_names, removed = scoring.score(con)
-                if not changed:
-                    raise Refused("the scores of every text named are those already: nothing changes")
-                reason = policy.scores_change(set_names, removed)
-                decision = self._decision(con, number, UNDER_REVIEW, declaration, reason, checked=False)
-                con.execute("CREATE TEMP TABLE scored_ids (id TEXT PRIMARY KEY)")
-                con.execute("INSERT INTO temp.scored_ids SELECT id FROM temp.scored")
-                with counts.changing(con, "temp.scored_ids", counts.SCORED):
-                    self._revise(con, "texts_revisions", "SELECT id FROM temp.scored_ids", number,
-                                 {"scores": "(SELECT s.scores FROM temp.scored s WHERE s.id = t.id)"})
-                self._link(con, decision, number, "scored_ids")
-            finally:
-                scoring.close(con)
+        with self.db.alone() as con, scoring.opened(con, changes), self._write("scores") as (con, number):
+            total, theirs = scoring.check(con, self.upstream_sql(), NAMED)
+            if total:
+                self._refuse_upstream("texts", theirs, total=total)
+            changed, left_out, set_names, removed = scoring.score(con)
+            if not changed:
+                raise Refused("the scores of every text named are those already: nothing changes")
+            reason = policy.scores_change(set_names, removed)
+            decision = self._decision(con, number, UNDER_REVIEW, declaration, reason, checked=False)
+            con.execute("CREATE TEMP TABLE scored_ids (id TEXT PRIMARY KEY)")
+            con.execute("INSERT INTO temp.scored_ids SELECT id FROM temp.scored")
+            with counts.changing(con, "temp.scored_ids", counts.SCORED):
+                self._revise(con, "texts_revisions", "SELECT id FROM temp.scored_ids", number,
+                             {"scores": "(SELECT s.scores FROM temp.scored s WHERE s.id = t.id)"})
+            self._link(con, decision, number, "scored_ids")
             return decision, reason, changed, left_out
 
     @_answers
@@ -1970,16 +2076,16 @@ class Depot:
         with self._write_over("scores", texts, stage, left) as (con, number, _):
             try:
                 stage("checking the texts")
-                con.execute("CREATE TEMP TABLE changes (id TEXT NOT NULL, scores TEXT NOT NULL, remove TEXT NOT NULL)")
+                con.execute("CREATE TEMP TABLE score_changes (id TEXT NOT NULL, scores TEXT NOT NULL, remove TEXT NOT NULL)")
                 if value is None:
-                    con.execute("INSERT INTO temp.changes SELECT id, '[]', json_array(:name) FROM temp.chosen",
+                    con.execute("INSERT INTO temp.score_changes SELECT id, '[]', json_array(:name) FROM temp.chosen",
                                 {"name": name})
                 else:
-                    con.execute("INSERT INTO temp.changes SELECT c.id, json_array(json_object('name', :name, 'value', "
+                    con.execute("INSERT INTO temp.score_changes SELECT c.id, json_array(json_object('name', :name, 'value', "
                                 ":value, 'content_version', t.content_version)), '[]' FROM temp.chosen c "
                                 "CROSS JOIN texts_revisions t ON t.id = c.id AND t.latest",
                                 {"name": name, "value": float(value)})
-                con.execute("CREATE INDEX temp.changes_id ON changes (id)")
+                con.execute("CREATE INDEX temp.score_changes_id ON score_changes (id)")
                 total, theirs = scoring.check(con, self.upstream_sql(), NAMED)
                 if total:
                     self._refuse_upstream("texts", theirs, total=total)
@@ -2144,10 +2250,12 @@ class Depot:
         asked = [tuple(one) + (None,) * (5 - len(one)) for one in needles]
         if not asked:
             raise Refused("an erasure names at least one needle")
-        with self._write("ask erasure") as (con, number):
-            named = sorted({one[0] for one in asked})
-            current = dict(con.execute("SELECT id, content_version FROM texts_revisions WHERE latest "
-                                       "AND id IN (SELECT value FROM json_each(?))", (_json(named),)).fetchall())
+        named = sorted({one[0] for one in asked})
+
+        def check() -> list[Needle]:
+            current = dict(self.db.reader().execute("SELECT id, content_version FROM texts_revisions WHERE latest "
+                                                    "AND id IN (SELECT value FROM json_each(?))",
+                                                    (_json(named),)).fetchall())
             for one in asked:
                 if one[0] not in current:
                     raise NotFound(f"no text {one[0]}")
@@ -2162,11 +2270,25 @@ class Depot:
                 document, item = documents[one.text][one.version], kinds_of[one.text] != PLAIN
                 erasure.check_needle({"kind": kinds_of[one.text], "text": None if item else document,
                                       "content": str(document) if item else None}, one)
-            self._erased(_request(reason, needles, "dry run"))  # a cut that breaks an item is refused now
+            self._cut(_request(reason, needles, "dry run"), _Cuts())  # a cut that breaks an item is refused now
+            return needles
+        with self._checked("ask erasure", lambda: self._reached(named), check) as (con, number, needles):
             decision = self._decision(con, number, UNDER_REVIEW, declaration)
             request = self._id(self._take(con, "erasures"))
             _insert(con, "erasures_revisions", [_erasure_row(_request(reason, needles, request, [decision]), number)])
             return request
+
+    def _reached(self, texts: list[str]) -> tuple:
+        """What an erasure that names the texts reads: their content versions and those of the conversations that quote
+        them, each with its parts, and the version each reads."""
+        texts = _json(sorted(set(texts)))
+        reached = ("SELECT value FROM json_each(?1) UNION SELECT conversation FROM quotes "
+                   "WHERE text IN (SELECT value FROM json_each(?1))")
+        reader = self.db.reader()
+        return (reader.execute("SELECT id, content_version FROM texts_revisions WHERE latest AND id IN "
+                               f"({reached}) ORDER BY id", (texts,)).fetchall(),
+                reader.execute(f"SELECT id, version, change, bytes FROM content_lists WHERE id IN ({reached}) "
+                               "ORDER BY id, version", (texts,)).fetchall())
 
     def decide_erasure(self, request: str, status: str, declaration: Declaration,
                        reason: str | None = None) -> bool:
@@ -2190,10 +2312,16 @@ class Depot:
         requests = list(dict.fromkeys(requests))
         if not requests:
             raise Refused("no erasure request is named")
-        with self._write("decide erasure") as (con, number):
-            found = {one["id"]: one for one in self._rows(
+        def named() -> dict[str, dict]:
+            return {one["id"]: one for one in self._rows(
                 "SELECT * FROM erasures WHERE id IN (SELECT value FROM json_each(?))", (_json(requests),))}
-            carry_out = {}
+
+        def seen() -> tuple:
+            found = named()
+            return found, self._reached([needle["text"] for one in found.values() for needle in one["needles"]])
+
+        def check() -> tuple[dict[str, bool], dict[str, tuple]]:
+            found, carry_out = named(), {}
             for request in requests:
                 if request not in found:
                     raise NotFound(f"no erasure {request}")
@@ -2208,15 +2336,25 @@ class Depot:
                     (_json(found[request]["decisions"]),))}
                 carry_out[request] = policy.admitted([*(decided[one] for one in found[request]["decisions"]),
                                                       {"status": status, "reason": reason}])
-                if carry_out[request]:
-                    self._erased(found[request])  # a cut that breaks an item is refused before any decision
+            carried = [request for request in requests if carry_out[request]]
+            if len(carried) > 1:
+                for request in carried:
+                    self._cut(found[request], _Cuts())  # each against the texts as they are now
             _check_declaration(declaration, reason)
+            self._open_cuts(con)
+            cuts, erased = _Cuts(con), {}
+            for request in carried:
+                self._refuse_moved(found[request], cuts)
+                erased[request] = self._cut(found[request], cuts)
+            return carry_out, erased, cuts
+        with self.db.alone() as con, self._checked("decide erasure", seen, check) as (
+                con, number, (carry_out, erased, cuts)):
+            self._write_cuts(con, number, cuts)
             for request in requests:
                 decision = self._decision(con, number, status, declaration, reason)
-                erased = self._erased(found[request], (con, number)) if carry_out[request] else None
                 self._revise(con, "erasures_revisions", [request], number,
-                             {"decisions": _APPEND, **({} if erased is None else {"erased": ":erased"})},
-                             {"decision": decision, "erased": _json(erased)})
+                             {"decisions": _APPEND, **({"erased": ":erased"} if request in erased else {})},
+                             {"decision": decision, "erased": _json(erased.get(request))})
         if any(carry_out.values()):
             self.db.checkpoint()
         return carry_out
@@ -2249,89 +2387,119 @@ class Depot:
                              "kind": held[one.text]["kind"] if one.text in held else None, **place}
                             for one, place in zip(needles, places)]}
 
-    def _erased(self, request: dict, write: tuple | None = None) -> list[dict]:
+    def _refuse_moved(self, request: dict, cuts: "_Cuts"):
+        """Refused when a passage the request names is no longer at its
+        place, which counts characters in a content version as it was when
+        the request was made: an erasure carried out since cut its text, or
+        one decided with it (cuts) removes characters before its end."""
+        needles = [one for one in _needles(request) if one.start is not None and one.text not in cuts.removed]
+        texts = _json(sorted({one.text for one in needles}))
+        cut = {one for (one,) in self.db.reader().execute(
+            "SELECT DISTINCT n.value ->> 'text' FROM erasures_revisions e, json_each(e.needles) n WHERE e.latest "
+            "AND e.erased IS NOT NULL AND e.change > (SELECT change FROM erasures_revisions WHERE id = ? AND revision = 1) "
+            "AND n.value ->> 'text' IN (SELECT value FROM json_each(?))", (request["id"], texts))}
+        before, now = ({} if not cuts.lists else self._versions(json.loads(texts), one) for one in (None, cuts))
+        for one in needles:
+            def reached(documents: dict) -> str:
+                """The string the needle counts in, up to the passage's end."""
+                document = documents[one.text][one.version]
+                return (document if one.field is None else erasure.resolve(json.loads(document), one.field))[:one.end]
+            if one.text in cut or (one.text, one.version) in cuts.lists and reached(before) != reached(now):
+                raise Refused(f"the erasure {request['id']} names a passage of {one.text} by its place, and another "
+                              "erasure cut that text since: refuse this one, and ask for the passage again")
+
+    def _cut(self, request: dict, cuts: "_Cuts") -> list[dict]:
         """What carrying out the erasure request erases: {length, hash_a,
-        hash_b (hexadecimal), at, needle} of each passage. With write (the
-        writer connection and the change number), it is carried out: every
-        version it cuts lists its new parts, written as they are cut, every
-        part of a text it cut that no version lists any longer goes, and
-        the texts it names whole go. A plain text's version keeps its parts
-        before the first one that loses a character, and the rest of it is
-        cut again by the rule of depot.parts from there; its parts are
-        read a few at a time. BadContent when a cut item no longer matches
-        its kind's schema. The conversations that quote a plain text it
-        reaches are cut too (quote_cuts), as items it names are."""
+        hash_b (hexadecimal), at, needle} of each passage. What it leaves is
+        added to cuts, over what the cuts made before left, and nothing is
+        written in the depot until _write_cuts: every version it cuts with
+        its new parts, and the texts it names whole. A plain text's version
+        keeps its parts before the first one that loses a character, and the
+        rest of it is cut again by the rule of depot.parts from there; its
+        parts are read a few at a time. BadContent when a cut item no longer
+        matches its kind's schema. The conversations that quote a plain text
+        it reaches are cut too (quote_cuts), as items it names are."""
         needles = _needles(request)
-        found = self._kinds(sorted({one.text for one in needles}))
+        found = {text: kind for text, kind in self._kinds(sorted({one.text for one in needles})).items()
+                 if text not in cuts.removed}
         kept = [at for at, one in enumerate(needles) if one.text in found]  # a text removed before has nothing left
         held = [needles[at] for at in kept]
         items = {text for text, kind in found.items() if kind != PLAIN}
         schemas = dict(self.db.reader().execute("SELECT id, schema FROM kinds").fetchall())
-        reader = self.reader()
-        documents = self._versions(sorted(found))
+        reader = cuts.reader(self)
+        documents = self._versions(sorted(found), cuts)
         sizes = {(one["id"], one["version"]): one["bytes"] for one in self._rows(
             "SELECT id, version, bytes FROM content_lists WHERE id IN (SELECT value FROM json_each(?))",
             (_json(sorted(found)),))}
         cut, removed, passages = erasure.carried_out(documents, held, items)
         for text, versions in self.quote_cuts(documents, cut, [(one, value) for one, value, _ in passages], items,
-                                              set(removed)).items():
+                                              set(removed), cuts).items():
             cut.setdefault(text, {}).update(versions)
             found[text] = "conversation"
             items.add(text)
-        if write:  # a cut version may be the one a text reads now, which changes what its counts hold
-            self._choose(write[0], sorted(cut), "cut")
-            sized = counts.measure(write[0], "temp.cut", counts.TEXT_SIZED)
-        for text, versions in cut.items():
-            known = self._held_parts(text) if write else set()
-            for version, value in sorted(versions.items()):
-                if text in items:
-                    kinds.check_content(found[text], schemas[found[text]], value)
-                    new = list(parted(value))
-                    listed_parts = [(one.hash, one.length) for one in new]
-                    length, size = sum(one.length for one in new), sum(one.bytes for one in new)
-                else:
-                    listed_parts, old, recut = _recut(reader, text, documents[text][version], value)
-                    size, new = sizes[text, version], []
-                    for one in recut:
-                        listed_parts.append((one.hash, one.length))
-                        size += one.bytes
-                        if write:
-                            new.append(one)
-                    size -= old[0]
-                    length = sum(part_length for _, part_length in listed_parts)
-                if write:
-                    con, number = write
-                    for one in new:
-                        if one.hash not in known:
-                            known.add(one.hash)
-                            con.execute("INSERT INTO parts (id, hash, change, value) VALUES (?, ?, ?, ?)",
-                                        (text, one.hash, number, pack(one.value)))
-                    con.execute("UPDATE content_lists SET parts = ?, length = ?, bytes = ? WHERE id = ? AND version = ?",
-                                (_parts_json(listed_parts), length, size, text, version))
-                    _resize(con, text, version, length, size)
-                    if found[text] == "conversation":
-                        _write_quotes(con, text, version, value)
-        # needle: the place among the request's needles of the first needle the passage covers; named before the
-        # parts go, since a passage of a text removed whole is read from them
+        # needle: the place among the request's needles of the first needle the passage covers
         named = [{**{name: value.hex() if isinstance(value, bytes) else value
                      for name, value in erasure.named(passage).items()},
                   "at": at, "needle": kept[merged.needles[0]]} for merged, passage, at in passages]
-        if write:
-            con, _ = write
-            now = counts.measure(con, "temp.cut", counts.TEXT_SIZED)
-            now.subtract(sized)
-            counts.shift(con, now)
-            _drop_unlisted(con, sorted(cut))
-            if removed:
-                self._choose(con, removed)
-                gone = counts.measure(con, "temp.chosen", counts.FACETS)
-                counts.shift(con, {key: -count for key, count in gone.items()})
-                counts.unlist(con, "temp.chosen", counts.LISTED)
-            _remove_texts(con, removed)
+        for text, versions in cut.items():
+            for version, value in sorted(versions.items()):
+                if text in items:
+                    kinds.check_content(found[text], schemas[found[text]], value)
+                    listed_parts, size, new = [], 0, parted(value)
+                else:
+                    listed_parts, old, new = _recut(reader, text, documents[text][version], value)
+                    size = cuts.lists[text, version][2] if (text, version) in cuts.lists else sizes[text, version]
+                for one in new:
+                    listed_parts.append((one.hash, one.length))
+                    size += one.bytes
+                    cuts.keep(text, one)
+                if text not in items:
+                    size -= old[0]
+                cuts.lists[text, version] = (listed_parts, sum(length for _, length in listed_parts), size)
+                if found[text] == "conversation":
+                    cuts.quoted[text, version] = json.loads(value)
+        cuts.removed.update(removed)
         return named
 
-    def quote_cuts(self, documents: dict, cut: dict, passages: list[tuple], items: set[str], removed: set[str]
-                   ) -> dict[str, dict[int, str]]:
+    @staticmethod
+    def _open_cuts(con):
+        """The temporary table of the parts that cuts make, empty."""
+        con.execute("CREATE TEMP TABLE IF NOT EXISTS cut_parts (id TEXT NOT NULL, hash BLOB NOT NULL, "
+                    "value BLOB NOT NULL, PRIMARY KEY (id, hash))")
+        con.execute("DELETE FROM temp.cut_parts")
+
+    def _write_cuts(self, con, number: int, cuts: "_Cuts"):
+        """Write what cuts left, at the change number: every version cut
+        lists its new parts, every part of a text cut that no version lists
+        any longer goes, and the texts named whole go."""
+        versions = {key: made for key, made in cuts.lists.items() if key[0] not in cuts.removed}
+        texts = sorted({text for text, _ in versions})
+        self._choose(con, texts, "cut")  # a cut version may be the one a text reads now, which changes its counts
+        sized = counts.measure(con, "temp.cut", counts.TEXT_SIZED)
+        con.execute("INSERT INTO parts (id, hash, change, value) SELECT c.id, c.hash, ?, c.value FROM temp.cut_parts c "
+                    "WHERE c.id IN (SELECT id FROM temp.cut) AND NOT EXISTS "
+                    "(SELECT 1 FROM parts p WHERE p.id = c.id AND p.hash = c.hash)", (number,))
+        for (text, version), (listed_parts, length, size) in versions.items():
+            con.execute("UPDATE content_lists SET parts = ?, length = ?, bytes = ? WHERE id = ? AND version = ?",
+                        (_parts_json(listed_parts), length, size, text, version))
+            _resize(con, text, version, length, size)
+            if (text, version) in cuts.quoted:
+                _write_quotes(con, text, version, cuts.quoted[text, version])
+        now = counts.measure(con, "temp.cut", counts.TEXT_SIZED)
+        now.subtract(sized)
+        counts.shift(con, now)
+        _drop_unlisted(con, texts)
+        removed = sorted(cuts.removed)
+        if removed:
+            self._choose(con, removed)
+            gone = counts.measure(con, "temp.chosen", counts.FACETS)
+            counts.shift(con, {key: -count for key, count in gone.items()})
+            counts.unlist(con, "temp.chosen", counts.LISTED)
+        _remove_texts(con, removed)
+        con.execute("DELETE FROM temp.cut_parts")
+
+    def quote_cuts(self, documents: dict, cut: dict, passages: list[tuple], items: set[str], removed: set[str],
+                   cuts: "_Cuts | None" = None) -> dict[str, dict[int, str]]:
         """What an erasure leaves of the conversations that quote a plain
         text it reaches (depot.erasure.cut_quotes): {id: {version: its
         cut content as JSON text}} for each version it changes. documents:
@@ -2340,9 +2508,10 @@ class Depot:
         a conversation it names being cut again from that; passages:
         (depot.erasure.Passage, its text) of each passage; items: the
         ids among its texts that are items, which no excerpt quotes;
-        removed: the texts it removes whole, whose own conversations go."""
+        removed: the texts it removes whole, whose own conversations go;
+        cuts: what the cuts made before it left."""
         reached = sorted({passage.text for passage, _ in passages if passage.text not in items})
-        quoting = self.quoting(reached, removed)
+        quoting = self.quoting(reached, removed | cuts.removed if cuts else removed, cuts)
         for text, versions in quoting.items():
             for version in versions:
                 if version in cut.get(text, {}):
@@ -2373,16 +2542,17 @@ class Depot:
                             (_parts_json([(one.hash, one.length) for one in new]), length, size, text, version))
                 _resize(con, text, version, length, size)
                 if kinds_of[text] == "conversation":
-                    _write_quotes(con, text, version, value)
+                    _write_quotes(con, text, version, json.loads(value))
         _drop_unlisted(con, sorted(cut))
 
-    def quoting(self, texts: list[str], skip: set[str]) -> dict[str, dict[int, str]]:
+    def quoting(self, texts: list[str], skip: set[str], cuts: "_Cuts | None" = None) -> dict[str, dict[int, str]]:
         """{id: {version: its content as JSON text}}, every content version,
         of each conversation of the depot, but those of skip, one of whose
         versions quotes one of the texts (depot.quotes), found through
         the table quotes and its index quotes_text, a conversation at a
         time."""
-        found, reader = {}, self.reader()
+        found, cuts = {}, cuts or _Cuts()
+        reader = cuts.reader(self)
         if not texts:
             return found
         held = [one for (one,) in self.db.reader().execute(
@@ -2390,7 +2560,8 @@ class Depot:
             "ORDER BY conversation", (_json(sorted(set(texts))),)).fetchall() if one not in skip]
         for one in self._rows("SELECT id, version, parts FROM content_lists WHERE id IN (SELECT value FROM json_each(?)) "
                               "ORDER BY id, version", (_json(held),)):
-            found.setdefault(one["id"], {})[one["version"]] = str(Parted(reader, one["id"], one["parts"]))
+            found.setdefault(one["id"], {})[one["version"]] = str(
+                Parted(reader, one["id"], cuts.parts(one)))
         return found
 
     def _kinds(self, texts: list[str]) -> dict[str, str]:
@@ -2403,14 +2574,15 @@ class Depot:
         """The hashes of the parts the depot holds of the text."""
         return {bytes(one) for (one,) in self.db.reader().execute("SELECT hash FROM parts WHERE id = ?", (text,))}
 
-    def _versions(self, texts: list[str]) -> dict[str, dict[int, Parted | str]]:
+    def _versions(self, texts: list[str], cuts: "_Cuts | None" = None) -> dict[str, dict[int, Parted | str]]:
         """Every content version of the texts named that the depot holds:
         {id: {version: its plain text, read lazily (parts.Parted), or an
-        item's content as JSON text}}."""
-        found, reader = {}, self.reader()
+        item's content as JSON text}}, as cuts left them when given."""
+        found, cuts = {}, cuts or _Cuts()
+        reader = cuts.reader(self)
         for one in self._rows("SELECT id, version, kind, parts FROM content_lists "
                               "WHERE id IN (SELECT value FROM json_each(?)) ORDER BY version", (_json(texts),)):
-            document = Parted(reader, one["id"], one["parts"])
+            document = Parted(reader, one["id"], cuts.parts(one))
             found.setdefault(one["id"], {})[one["version"]] = document if one["kind"] == PLAIN else str(document)
         return found
 
@@ -2743,21 +2915,21 @@ class Depot:
 
     def _store(self, con, number: int, contents: Sequence[dict]) -> list[tuple[str, int, int]]:
         """Write the content versions a change numbered number adds
-        (contents: {id, version, kind, source: its plain text or an item's
-        JSON, depot.parts.Source}): the parts of each that its text does
-        not hold yet, read and written a few at a time, then its row of
+        (contents: {id, version, kind, parts: those of its content, _ready,
+        conversation: its value when it is one}): the parts of each that its
+        text does not hold yet, then its row of
         content_lists. (kind, length, bytes) of each, in order, what a
         revision that reads it keeps (schema.SIZES)."""
         sizes = []
         for one in contents:
             own = self._held_parts(one["id"]) if one["version"] > 1 else set()
             found = []
-            for part in parted(one["source"]):
-                found.append((part.hash, part.length, part.bytes))
-                if part.hash not in own:
-                    own.add(part.hash)
+            for hash_, length, size, stored in one["parts"]:
+                found.append((hash_, length, size))
+                if hash_ not in own:
+                    own.add(hash_)
                     con.execute("INSERT INTO parts (id, hash, change, value) VALUES (?, ?, ?, ?)",
-                                (one["id"], part.hash, number, pack(part.value)))
+                                (one["id"], hash_, number, stored))
             _insert(con, "content_lists", [{"id": one["id"], "version": one["version"], "change": number,
                                             "kind": one["kind"],
                                             "parts": _parts_json([(hash_, length) for hash_, length, _ in found]),
@@ -2765,7 +2937,7 @@ class Depot:
                                             "bytes": sum(size for _, _, size in found)}])
             sizes.append((one["kind"], sum(length for _, length, _ in found), sum(size for _, _, size in found)))
             if one["kind"] == "conversation":
-                _write_quotes(con, one["id"], one["version"], one["source"])
+                _write_quotes(con, one["id"], one["version"], one["conversation"])
         return sizes
 
 
@@ -2910,13 +3082,13 @@ def _remove_texts(con, texts: list[str]):
             con.execute(f"DELETE FROM {table} WHERE {column} IN (SELECT value FROM json_each(?))", (_json(texts),))
 
 
-def _write_quotes(con, conversation: str, version: int, content: str):
+def _write_quotes(con, conversation: str, version: int, content: dict):
     """Write the rows of quotes of a content version of a conversation (its
-    content as JSON text): the ids of the texts its excerpts quote, in place
+    content): the ids of the texts its excerpts quote, in place
     of those it had."""
     con.execute("DELETE FROM quotes WHERE conversation = ? AND version = ?", (conversation, version))
     con.executemany("INSERT INTO quotes (conversation, version, text) VALUES (?, ?, ?)",
-                    [(conversation, version, text) for text in quotes.quoted(json.loads(content))])
+                    [(conversation, version, text) for text in quotes.quoted(content)])
 
 
 def index_quotes(con, rows: list[dict]):
@@ -2932,7 +3104,7 @@ def index_quotes(con, rows: list[dict]):
             content = str(Parted(reader, one["id"], json.loads(one["parts"])))
         except LookupError:
             continue
-        _write_quotes(con, one["id"], one["version"], content)
+        _write_quotes(con, one["id"], one["version"], json.loads(content))
 
 
 def _json(value) -> str | None:

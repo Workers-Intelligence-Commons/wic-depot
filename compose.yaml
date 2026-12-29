@@ -30,6 +30,7 @@ services:
       DEPOT_LISTING_BYTES: ${DEPOT_LISTING_BYTES:-}
       DEPOT_BODY_BYTES: ${DEPOT_BODY_BYTES:-}
       DEPOT_CHOICE_SECONDS: ${DEPOT_CHOICE_SECONDS:-}
+      DEPOT_WRITE_SECONDS: ${DEPOT_WRITE_SECONDS:-}
       DEPOT_CONNECTIONS: ${DEPOT_CONNECTIONS:-}
     logging: {driver: json-file, options: {max-size: 10m, max-file: "5"}}
 

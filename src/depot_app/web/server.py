@@ -8,9 +8,11 @@ body only of the type the routes declare, application/json, which a page of
 another site cannot send without the server's leave, never given: so such a
 page can neither write to a depot nor read it. No page of another site may
 show it in a frame either. A query or a filter's condition only reads the
-depot's file and runs in a process of its own, stopped at a time limit
-and capped in memory (readers.py); the follow routes, which a clone or a
-pull of this depot reads, send their answers as they are made (Stream);
+depot's file. Every request of the pages is answered by a process of its
+own kind (pages.py), stopped at a time limit or when its caller leaves, and
+capped in memory: this process only receives it and sends its answer. The
+follow routes, which a clone or a pull of this depot reads, send their
+answers as they are made (Stream);
 the long work runs in the jobs' queue (depot_app.jobs); and a pull and a change of the
 depot's maintainer or takedown contact are commands only. Each route declares the JSON
 Schema of the body it takes and
@@ -37,23 +39,21 @@ import sys
 import threading
 import time
 import traceback
-from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Callable, Iterator
-from urllib.parse import parse_qsl, unquote, urlsplit
-
-import jsonschema
+from urllib.parse import urlsplit
 
 from depot.lines import ERROR, say
 
 from ..limits import Limits
 from ..readers import Encoded
-from ..v1.routes import Asked, Problem, values
+from ..v1.routes import Asked, Problem
 from ..v1.wire import refuse
 from ..v1.workers import Workers
 from ..version import VERSION
+from .asking import JSON, Route, Stream, answered
 from .hosts import LOOPBACK, own_name
+from .pages import Gone, Pages
 
 PROBLEMS = {"type": "object", "required": ["problems"],
             "properties": {"problems": {"type": "array", "items": {"type": "string"}}}}
@@ -64,9 +64,8 @@ SERVICE = "/v1/"  # what the paths of the routes other services ask begin with
 IDLE = 75  # seconds a connection may wait for its next request and its headers, or for more of the body it is sending
 BODY_SECONDS, RATE = 60, 16 << 10  # a body comes within so many seconds, and one more for each RATE bytes it holds
 SEND, SENT = 100, 1 << 20  # the seconds a caller may take to accept SENT bytes of an answer
-VALUES = 10_000_000  # values the JSON of a body of the pages holds at most, which bounds the memory it takes once read
+BODIES = 1 << 30  # bytes of the bodies of the pages' requests held at once, past the one a deployment allows alone
 BLOCK = 1 << 20  # bytes of a body read at a time
-JSON = "application/json"
 # what every answer to a browser says: its type is the one told, and no page of another site shows it or loads it
 GUARDS = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "frame-ancestors 'none'",
           "Cross-Origin-Resource-Policy": "same-origin"}
@@ -112,51 +111,6 @@ class _Timed(io.RawIOBase):
         return self.connection.recv_into(buffer)
 
 
-@dataclass(frozen=True)
-class Stream:
-    """An answer sent as it is made, chunk by chunk, of the media type kind,
-    so an answer of any size never sits whole in memory; with length, its
-    bytes in all (Content-Length), and with headers, more headers to send
-    (Cache-Control among them in place of no-store)."""
-    kind: str
-    chunks: Iterator[bytes]
-    length: int | None = None
-    headers: dict = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class Request:
-    """What a route that asks for it (Route.request) gets of its request:
-    the values of its query string (the last of each name)."""
-    query: dict[str, str]
-
-
-@dataclass(frozen=True)
-class Route:
-    """method and pattern ("/api/texts/{id}") select the handler, which
-    gets the pattern's values and the request's JSON body (None for GET) and
-    returns (HTTP status, JSON payload, an Encoded payload or a Stream). summary says what it does; body is
-    the JSON Schema of the body it takes (None: no body); answer the JSON
-    Schema of a successful answer; with request, the handler gets the
-    Request too, as a third argument; query names the query string's
-    values it reads, each with its description."""
-    method: str
-    pattern: str
-    handler: Callable[..., tuple[int, object]]
-    summary: str = ""
-    body: dict | None = None
-    answer: dict | None = None
-    request: bool = False
-    query: dict = field(default_factory=dict)
-
-    def match(self, method, path):
-        if method != self.method:
-            return None
-        regex = re.sub(r"\\\{(\w+)\\\}", r"(?P<\1>[^/]+)", re.escape(self.pattern))
-        found = re.fullmatch(regex, path)
-        return {k: unquote(v) for k, v in found.groupdict().items()} if found else None
-
-
 def openapi(routes: list[Route]) -> dict:
     """The OpenAPI 3.1 description of the routes."""
     paths = {}
@@ -186,22 +140,25 @@ def openapi(routes: list[Route]) -> dict:
 
 
 def make_server(routes: list[Route], static: Path | None, port: int = 0, host: str = "127.0.0.1",
-                workers: Workers | None = None, hosts: frozenset[str] = LOOPBACK, limits: Limits = Limits()
-                ) -> ThreadingHTTPServer:
+                workers: Workers | None = None, hosts: frozenset[str] = LOOPBACK, limits: Limits = Limits(),
+                pages: Pages | None = None) -> ThreadingHTTPServer:
     """A server on host:port (0: any free port), not started yet:
     call serve_forever(). static: the folder of the built interface, None
     to serve no page. workers: what answers the routes other services ask,
-    which are not served without it. hosts: the names it answers to
-    (hosts.py). OSError if the port is taken."""
+    which are not served without it. pages: the processes that answer the
+    routes, but those marked `here`; without it, this process answers them
+    all. hosts: the names it answers to (hosts.py). OSError if the port is
+    taken."""
     static = None if static is None else Path(static).resolve()
     routes = [*routes, Route("GET", "/api/openapi.json", lambda values, body: (200, description),
-                             "this description of every route", answer={"type": "object"})]
+                             "this description of every route", answer={"type": "object"}, here=True)]
     description = openapi(routes)
 
     class Server(ThreadingHTTPServer):
         address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
         request_queue_size = 128
         places = threading.BoundedSemaphore(limits.connections)
+        bodies, counting = 0, threading.Lock()  # the bytes of the bodies of the pages' requests under way
 
         def process_request(self, request, client_address):
             if not self.places.acquire(blocking=False):
@@ -270,14 +227,28 @@ def make_server(routes: list[Route], static: Path | None, port: int = 0, host: s
         def _is_json(self) -> bool:
             return self.headers.get_content_type() == JSON and "Content-Type" in self.headers
 
-        def _read(self, length: int) -> bytes | None:
-            """The body, None when it did not come whole in time."""
+        def _held(self, size: int) -> bool:
+            """Count size more bytes of the bodies of the pages' requests: whether they fit."""
+            with self.server.counting:
+                if self.server.bodies + size > max(BODIES, 2 * limits.body_bytes):
+                    return False
+                self.server.bodies += size
+                self._counted += size
+                return True
+
+        def _given(self):
+            with self.server.counting:
+                self.server.bodies -= self._counted
+                self._counted = 0
+
+        def _read(self, length: int, room=lambda size: True) -> bytes | None:
+            """The body, None when it did not come whole in time, or found no room."""
             self._timed.deadline = time.monotonic() + BODY_SECONDS + length / RATE
             found = bytearray()
             try:
                 while len(found) < length:
                     block = self.rfile.read1(min(BLOCK, length - len(found)))
-                    if not block:
+                    if not block or not room(len(block)):
                         return None
                     found += block
             except OSError:  # it went away, or was too slow
@@ -362,48 +333,39 @@ def make_server(routes: list[Route], static: Path | None, port: int = 0, host: s
             self._file(path)
 
         def _api(self, method, path, query=""):
-            body = None
-            if method != "GET":
-                length = self._length()
-                refused = ((411, "a request gives the length of its body once (Content-Length)") if length is None
-                           else (413, f"a body holds at most {limits.body_bytes} bytes") if length > limits.body_bytes
-                           else (415, f"a body is sent as {JSON}") if not self._is_json() else None)
-                if refused:
-                    self._json(refused[0], {"problems": [refused[1]]})
-                    return self._drained()
-                sent = self._read(length)
-                if sent is None:
-                    return
-                if values(sent, VALUES) > VALUES:
-                    return self._json(413, {"problems": [f"the body holds more than {VALUES} values"]})
+            sent = b""
+            self._counted = 0
+            try:
+                if method != "GET":
+                    length = self._length()
+                    refused = ((411, "a request gives the length of its body once (Content-Length)") if length is None
+                               else (413, f"a body holds at most {limits.body_bytes} bytes")
+                               if length > limits.body_bytes
+                               else (415, f"a body is sent as {JSON}") if not self._is_json() else None)
+                    if refused:
+                        self._json(refused[0], {"problems": [refused[1]]})
+                        return self._drained()
+                    sent = self._read(length, self._held)
+                    if sent is None:
+                        return
+                if pages is None or any(route.here and route.match(method, path) is not None for route in routes):
+                    return self._told(*answered(routes, method, path, query, sent))
                 try:
-                    body = json.loads(sent or b"null")
-                    del sent
-                except (ValueError, RecursionError) as error:
-                    return self._json(400, {"problems": [f"the body is not JSON: {error}"]})
-            for route in routes:
-                named = route.match(method, path)
-                if named is not None:
-                    if route.body is not None:
-                        error = jsonschema.exceptions.best_match(
-                            jsonschema.Draft202012Validator(route.body).iter_errors(body))
-                        if error is not None:
-                            where = "/".join(map(str, error.absolute_path)) or "(top level)"
-                            return self._json(400, {"problems": [f"the body, at {where}: {error.message}"]})
-                    try:
-                        if route.request:
-                            answer = route.handler(named, body, Request(dict(parse_qsl(query))))
-                        else:
-                            answer = route.handler(named, body)
-                    except Exception as error:  # answered, so that the page shows it, and its trace printed
-                        say(traceback.format_exc().rstrip(), ERROR)
-                        return self._json(500, {"problems": [f"{type(error).__name__}: {error}"]})
-                    if isinstance(answer[1], Stream):
-                        return self._stream(*answer)
-                    if isinstance(answer[1], Encoded):
-                        return self._send(answer[0], answer[1].data, "application/json")
-                    return self._json(*answer)
-            self._json(404, {"problems": [f"no route {method} {path}"]})
+                    with pages.answer(self.connection, method, path, query, sent) as answer:
+                        del sent
+                        self._given()
+                        self._told(*answer)
+                except Gone:
+                    pass
+            finally:
+                self._given()
+
+        def _told(self, status, payload):
+            if isinstance(payload, Stream):
+                return self._stream(status, payload)
+            if isinstance(payload, Encoded):
+                return self._send(status, payload.data, JSON)
+            return self._json(status, payload)
 
         def _file(self, path):
             if static is None:
@@ -441,7 +403,7 @@ def make_server(routes: list[Route], static: Path | None, port: int = 0, host: s
                 self._guarded()
                 for chunk in stream.chunks:
                     self._write(chunk)
-            except (ConnectionError, TimeoutError):  # the client went away, or stopped reading: the stream stops there
+            except (ConnectionError, TimeoutError, Gone):  # the client went away, or stopped reading: the stream stops
                 pass
             except Exception:  # the headers are sent: the client sees the answer cut short
                 say(traceback.format_exc().rstrip(), ERROR)

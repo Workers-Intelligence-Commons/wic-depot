@@ -1,11 +1,12 @@
-"""A change of the scores of many texts (Depot.edit_scores), made inside
-the change's transaction over temporary tables of its connection, so its
-cost in memory stays the same whatever the number of texts it names.
+"""A change of the scores of many texts (Depot.edit_scores), made over
+temporary tables of its connection, so its cost in memory stays the same
+whatever the number of texts it names. The lines are read and checked before
+the change's transaction opens.
 
 A change names each text on one JSON object: {"id": ID, "scores": [{"name":
 N, "value": V, "content_version": C}], "remove": [N]}, scores and remove
 each optional. Python reads the lines one at a time, checks the shape of
-each, and writes it into the temporary table `changes` (id, scores, remove:
+each, and writes it into the temporary table `score_changes` (id, scores, remove:
 each name trimmed, as JSON text); every rule across texts is then one
 query. The texts whose scores change go into the temporary table `scored`
 (id, scores: its new scores, those it had less those removed or set again,
@@ -13,6 +14,7 @@ plus those set, in the order of their names, null for none), which the
 new revisions read.
 """
 
+import contextlib
 import json
 import math
 from collections.abc import Iterable, Iterator
@@ -27,25 +29,35 @@ BATCH = 1000  # the lines written into the temporary table at a time
 
 
 def open_changes(con, changes: str | Path | Iterable[dict]):
-    """The temporary table changes, filled from changes: a JSON-lines file
+    """The temporary table score_changes, filled from changes: a JSON-lines file
     (blank lines skipped) or the lines as objects (a web request's).
     Refused for a file that cannot be read or is not JSON lines, or for a
     change of another shape (_checked)."""
-    con.execute("CREATE TEMP TABLE changes (id TEXT NOT NULL, scores TEXT NOT NULL, remove TEXT NOT NULL)")
+    con.execute("CREATE TEMP TABLE score_changes (id TEXT NOT NULL, scores TEXT NOT NULL, remove TEXT NOT NULL)")
     batch = []
     for one in _lines(changes):
         batch.append(_checked(one))
         if len(batch) == BATCH:
-            con.executemany("INSERT INTO temp.changes VALUES (?, ?, ?)", batch)
+            con.executemany("INSERT INTO temp.score_changes VALUES (?, ?, ?)", batch)
             batch = []
     if batch:
-        con.executemany("INSERT INTO temp.changes VALUES (?, ?, ?)", batch)
-    con.execute("CREATE INDEX temp.changes_id ON changes (id)")
+        con.executemany("INSERT INTO temp.score_changes VALUES (?, ?, ?)", batch)
+    con.execute("CREATE INDEX temp.score_changes_id ON score_changes (id)")
+
+
+@contextlib.contextmanager
+def opened(con, changes: str | Path | Iterable[dict]) -> Iterator[None]:
+    """open_changes, before the write that reads what it fills, and close once the block ends."""
+    try:
+        open_changes(con, changes)
+        yield
+    finally:
+        close(con)
 
 
 def close(con):
     """Drop the temporary tables of a change of scores."""
-    for name in ("changes", "scored", "scored_ids"):
+    for name in ("score_changes", "scored", "scored_ids"):
         con.execute(f"DROP TABLE IF EXISTS temp.{name}")
 
 
@@ -105,6 +117,11 @@ def _checked(given: tuple[object, str]) -> tuple[str, str, str]:
                 break
         if not problem and any(not isinstance(name, str) or not name.strip() for name in one.get("remove") or []):
             problem = "has a name to remove that is not text, or is empty"
+        if not problem:
+            names = [score["name"].strip() for score in one.get("scores") or []]
+            if len(set(names)) < len(names) or not set(names).isdisjoint(
+                    name.strip() for name in one.get("remove") or []):
+                raise Refused(f"the change of {one['id']} sets or removes a score more than once")
     if problem:
         shown = line if len(line) <= 200 else line[:200] + "..."
         raise Refused(f"a change of scores {problem} ({SHAPE}): {shown}")
@@ -119,28 +136,22 @@ def check(con, upstream_sql: str, named: int) -> tuple[int, list[str]]:
     query; (how many texts named the upstream owns, upstream_sql over id
     holding, and the first `named` of them by id), for the caller to
     refuse: (0, []) when none is."""
-    if not con.execute("SELECT 1 FROM temp.changes LIMIT 1").fetchall():
+    if not con.execute("SELECT 1 FROM temp.score_changes LIMIT 1").fetchall():
         raise Refused("no text is named: nothing to score")
-    twice = con.execute("SELECT id FROM temp.changes GROUP BY id HAVING count(*) > 1 ORDER BY id LIMIT 1").fetchall()
+    twice = con.execute("SELECT id FROM temp.score_changes GROUP BY id HAVING count(*) > 1 ORDER BY id LIMIT 1").fetchall()
     if twice:
         raise Refused(f"a change names each text once, not {twice[0][0]} several times")
-    found = con.execute("""SELECT c.id FROM temp.changes c WHERE
-        (SELECT count(*) - count(DISTINCT s.value ->> 'name') FROM json_each(c.scores) s) > 0
-        OR EXISTS (SELECT 1 FROM json_each(c.scores) s, json_each(c.remove) r WHERE s.value ->> 'name' = r.value)
-        ORDER BY c.id LIMIT 1""").fetchall()
-    if found:
-        raise Refused(f"the change of {found[0][0]} sets or removes a score more than once")
-    missing = con.execute("SELECT count(*), min(c.id) FROM temp.changes c WHERE NOT EXISTS "
+    missing = con.execute("SELECT count(*), min(c.id) FROM temp.score_changes c WHERE NOT EXISTS "
                           "(SELECT 1 FROM texts_revisions t WHERE t.id = c.id AND t.latest)").fetchall()
     if missing[0][0]:
         raise NotFound(f"{missing[0][0]} of the texts named are no text of the depot (the first: {missing[0][1]})")
-    total = con.execute(f"SELECT count(*) FROM temp.changes WHERE {upstream_sql}").fetchall()[0][0]
+    total = con.execute(f"SELECT count(*) FROM temp.score_changes WHERE {upstream_sql}").fetchall()[0][0]
     if total:
         return total, [one for (one,) in con.execute(
-            f"SELECT id FROM temp.changes WHERE {upstream_sql} ORDER BY id LIMIT {int(named)}").fetchall()]
+            f"SELECT id FROM temp.score_changes WHERE {upstream_sql} ORDER BY id LIMIT {int(named)}").fetchall()]
     late = con.execute("""SELECT c.id, s.value ->> 'name', s.value ->> 'content_version' AS version,
         (SELECT max(v.version) FROM content_lists v WHERE v.id = c.id) AS last
-        FROM temp.changes c, json_each(c.scores) s WHERE version > last ORDER BY c.id LIMIT 1""").fetchall()
+        FROM temp.score_changes c, json_each(c.scores) s WHERE version > last ORDER BY c.id LIMIT 1""").fetchall()
     if late:
         text, name, version, last = late[0]
         raise Refused(f"the text {text} has no content version {version} (its last is {last}), which the score "
@@ -156,7 +167,7 @@ def score(con) -> tuple[int, int, list[str], list[str]]:
     con.execute("CREATE TEMP TABLE scored (id TEXT PRIMARY KEY, scores TEXT)")
     changed = left_out = 0
     set_names, removed, batch = set(), set(), []
-    cursor = con.cursor().execute("SELECT c.id, c.scores, c.remove, t.scores FROM temp.changes c "
+    cursor = con.cursor().execute("SELECT c.id, c.scores, c.remove, t.scores FROM temp.score_changes c "
                                   "CROSS JOIN texts_revisions t ON t.id = c.id AND t.latest")
     for text, given, remove, old in cursor:
         given, remove, old = json.loads(given), set(json.loads(remove)), json.loads(old) if old else []
@@ -167,8 +178,9 @@ def score(con) -> tuple[int, int, list[str], list[str]]:
             left_out += 1
             continue
         changed += 1
-        set_names.update(one["name"] for one in new or [] if one not in old)
-        removed.update(one["name"] for one in old if one["name"] not in {n["name"] for n in new or []})
+        before, after = ({one["name"]: one for one in scores} for scores in (old, new or []))
+        set_names.update(name for name, one in after.items() if one != before.get(name))
+        removed.update(name for name in before if name not in after)
         batch.append((text, _json(new)))
         if len(batch) == BATCH:
             con.executemany("INSERT INTO temp.scored VALUES (?, ?)", batch)

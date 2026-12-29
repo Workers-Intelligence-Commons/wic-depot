@@ -9,7 +9,7 @@ depot_app.web.snapshots'.
 from depot import Depot
 from .. import shared
 from ..jobs import Jobs
-from .server import Route
+from .asking import Route
 from .snapshots import snapshot_routes
 
 

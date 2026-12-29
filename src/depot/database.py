@@ -77,7 +77,7 @@ import shutil
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote
@@ -189,6 +189,8 @@ class Database:
         self.waiting = self.path.with_name(self.path.name + WAITING)
         self.readonly = readonly
         self.deadline: float | None = None  # when a person's statement is interrupted, a time.monotonic() value
+        self.beginning: Callable[[], None] | None = None  # called by each write once it holds the write lock
+        self.cache: int | None = None  # the KiB of page cache of the writing connection, in place of cache_kib's
         self._lock = threading.RLock()
         self._local = threading.local()
         self._writer = None
@@ -389,6 +391,8 @@ class Database:
             con.execute("BEGIN IMMEDIATE")
             session = pending = None
             try:
+                if self.beginning is not None:
+                    self.beginning()
                 self._settle(con)
                 previous = con.execute("SELECT coalesce(max(id), 0) FROM changes").fetchall()[0][0]
                 number, made_at = max(previous, past) + 1, now()
@@ -475,7 +479,8 @@ class Database:
         if self.readonly:
             raise NotADepot(f"{self.path} is opened to read only")
         if self._writer is None:
-            self._writer = self.connect(pragmas=WRITER)
+            self._writer = self.connect(pragmas=WRITER if self.cache is None else (
+                *WRITER, f"cache_size = -{self.cache}"))
         return self._writer
 
     def waiting_files(self) -> list[Path]:

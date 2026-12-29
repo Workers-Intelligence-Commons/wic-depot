@@ -16,6 +16,7 @@ from depot_app import jobs as jobs_module
 from depot_app.jobs import KIND_GONE, WRITES_BEFORE, Jobs, connected
 from depot_app.web.routes import STATUSES, routes
 from depot_app.web.server import make_server
+from depot_app.web.pages import Pages
 from operations import answered, from_a_worker, slow_once, written_once
 
 ME = Declaration("Ada Lovelace", "ada@example.org", True)
@@ -53,8 +54,9 @@ def served(tmp_path, monkeypatch):
     def serve(depot):
         jobs = Jobs(depot.address, STATUSES)
         jobs.start()
-        server = make_server(routes(depot, jobs), static)
-        started.append((server, jobs))
+        pages = Pages(depot.address, on_job=jobs.wake)
+        server = make_server(routes(depot, jobs, None), static, pages=pages)
+        started.append((server, jobs, pages))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         port = server.server_address[1]
 
@@ -71,10 +73,11 @@ def served(tmp_path, monkeypatch):
         return call
 
     yield serve
-    for server, jobs in started:
+    for server, jobs, pages in started:
         server.shutdown()
         server.server_close()
         jobs.stop()
+        pages.stop()
 
 
 def ended(call, job: str) -> dict:

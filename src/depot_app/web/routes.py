@@ -33,6 +33,7 @@ from depot import Declaration, Depot, NewText, counts as facets, crediting, erro
 from depot.filters import STATUSES as TEXT_STATUSES
 from depot.depot import (ALREADY, ALREADY_UNDER_REVIEW, BELONGS_TO_UPSTREAM, CHANGED_SINCE, COUNT_STEP, CREDITS, INDEXED,
                              NO_ALLOWED_LICENSE, ORDERS, SORTED, TEXT_WINDOW, WINDOW)
+from depot.checking import ENTRIES
 from depot.erasure import CONTEXT
 from depot.filters import Filter, Score
 from depot.kinds import PLAIN
@@ -41,11 +42,10 @@ from depot.schema import ADMITTED, REFUSED, UNDER_REVIEW
 from .. import readers as limits, shared
 from ..shared import CONFIRMATION, REQUIREMENTS, jsonable
 from ..dock import DockError
-from ..readers import Readers, chosen_by
-from ..jobs import CONDITION, Busy, Jobs
+from ..jobs import CONDITION, SEARCH, Busy, Jobs
 from .queue import queue_routes
 from .translations import ModelsUnreachable, translation_routes
-from .server import Request, Route, Stream
+from .asking import Request, Route, Stream
 
 # the HTTP status of each failure; a failure's status is that of the first of its classes listed here
 STATUSES = {errors.NotFound: 404, errors.BadQuery: 400, Busy: 409, DockError: 503,
@@ -54,19 +54,23 @@ STATUSES = {errors.NotFound: 404, errors.BadQuery: 400, Busy: 409, DockError: 50
 RETAG_COSTS = {"changed": 10, "written": 50, "bytes": 1 << 20, "seconds": 5}
 
 TEXT = {"type": "string", "minLength": 1}
-NAMES = {"type": "array", "items": TEXT}
+# the most entries the lists of a request hold, far above what a page or a program sends: words about texts (tags,
+# licenses, authors, kinds), the passages an erasure names, and texts named one by one, as many as one change of many texts takes
+WORDS, PASSAGES, NAMED = 1000, 10_000, rewriting.MOST
+NAMES = {"type": "array", "items": TEXT, "maxItems": WORDS}
+IDENTIFIERS = {**NAMES, "maxItems": NAMED}
 OBJECT, ROWS = {"type": "object"}, {"type": "array", "items": {"type": "object"}}
 DECLARATION = {"type": "object", "required": ["name", "email", "accepted"],
                "description": f"who decides; accepted is the confirmation: {CONFIRMATION}",
                "properties": {"name": TEXT, "email": TEXT, "accepted": {"type": "boolean"}}}
 ID = {"type": "object", "required": ["id"], "properties": {"id": TEXT}}
 # ids named exactly: erasure requests decided together
-IDS = {"type": "array", "items": TEXT, "minItems": 1, "uniqueItems": True}
+IDS = {**NAMES, "minItems": 1, "uniqueItems": True}
 INLINE = 100  # a write over at most this many texts runs in the request, not as a job, while no job runs
 WAIT = 1.0  # seconds a request that starts a job waits for its end before it answers the job running
 NAMED_TITLES = 3  # the texts a job's title names, of a write over named texts
 # where a page of texts starts or ends: a row's values of the order, as a page gives them
-PLACE = {"type": "array", "items": {"type": ["string", "integer", "number"]}, "minItems": 1}
+PLACE = {"type": "array", "items": {"type": ["string", "integer", "number"]}, "minItems": 1, "maxItems": 10}
 NULLABLE_PLACE = {"oneOf": [PLACE, {"type": "null"}]}
 # how many characters of text a page of passages holds at most, by default and at the most a request may ask
 PASSAGE_CHARACTERS, MAX_PASSAGE_CHARACTERS = 200_000, 2_000_000
@@ -119,10 +123,11 @@ def small(selection: dict) -> bool:
     return ids is not None and len(ids) <= INLINE
 
 
-def written_by_hand(selection: dict) -> bool:
-    """Whether what matches the selection's texts holds words a person wrote, a condition or a search, whose reading
-    may take long."""
-    return any((selection["filter"].get(name) or "").strip() for name in ("where", "search"))
+def lane_of(selection: dict) -> str | None:
+    """The lane of a write over the selection's texts: CONDITION when an SQL condition chooses them, SEARCH when the
+    words of a search do, each of which may take long, else None, its kind's."""
+    found = selection["filter"]
+    return CONDITION if (found.get("where") or "").strip() else SEARCH if (found.get("search") or "").strip() else None
 
 
 # The operations a job runs, by name of function, so that a job's process imports them: each takes the depot, its
@@ -158,12 +163,10 @@ def retag_texts(depot: Depot, selection: Filter, add: list[str], remove: list[st
     return {"decision": decision, "changed": changed, "left_out": left_out, "left": left}
 
 
-def routes(depot: Depot, jobs: Jobs) -> list[Route]:
-    """Every route over depot; a person's SQL runs in reader processes
-    (depot_app.readers), and a write over many texts in a job of jobs,
-    whose runner the caller starts."""
-    readers = Readers(depot.address)
-    depot.selector = chosen_by(depot, readers)
+def routes(depot: Depot, jobs: Jobs, readers) -> list[Route]:
+    """Every route over depot; what a person writes to choose texts is read
+    by readers (readers.Reads, or what stands for it), and a write over many
+    texts runs in a job of jobs, whose runner the caller starts."""
 
     def job(title: str, selection: dict, few: bool, operation, *args) -> tuple[int, dict]:
         """Run operation over the depot with args, titled by what it does (the
@@ -176,7 +179,7 @@ def routes(depot: Depot, jobs: Jobs) -> list[Route]:
         if few and not jobs.writing():
             state = jobs.record("write", title, depot, operation, *args)
         else:
-            lane = CONDITION if written_by_hand(selection) else None
+            lane = lane_of(selection)
             state = jobs.wait(jobs.add("write", title, operation, *args, lane=lane)["id"], WAIT)
         if state["state"] in ("refused", "failed", "cancelled"):
             return state["status"] or 409, {"problems": [state["problem"]], "job": state["id"]}
@@ -501,20 +504,20 @@ def routes(depot: Depot, jobs: Jobs) -> list[Route]:
                              "start and end absent or null: the whole text or item"}
     nullable = {"type": ["string", "null"]}
     # the credits a line of a change of many texts' credits names, each optional, null clearing it
-    credits_given = {"title": nullable, "authors": {"type": ["array", "null"], "items": TEXT},
+    credits_given = {"title": nullable, "authors": {**NAMES, "type": ["array", "null"]},
                 "tags": {**NAMES, "type": ["array", "null"]}, "address": nullable, "notice": nullable}
     text_filter = {"type": "object", "description": "a text matches when it matches every part given; no part: "
                    "every text",
-                   "properties": {"ids": {"type": ["array", "null"], "items": TEXT,
+                   "properties": {"ids": {**IDENTIFIERS, "type": ["array", "null"],
                                           "description": "only these texts; null or absent: any text"},
                                   "tags": {**NAMES, "description": "the text has every one"},
                                   "licenses": {**NAMES, "description": "the text names one of them"},
-                                  "statuses": {"type": "array", "items": {"enum": list(TEXT_STATUSES)},
+                                  "statuses": {"type": "array", "maxItems": WORDS, "items": {"enum": list(TEXT_STATUSES)},
                                                "description": "the text has one of them"},
                                   "kinds": {**NAMES, "description": "the content version its current revision "
                                             "reads is of one of these kinds (plain, conversation, task, ...)"},
                                   "decision": {**nullable, "description": "the id of a decision the text is on"},
-                                  "scores": {"type": "array", "description": "the text has every one", "items": {
+                                  "scores": {"type": "array", "maxItems": WORDS, "description": "the text has every one", "items": {
                                       "type": "object", "required": ["name"], "additionalProperties": False,
                                       "properties": {"name": TEXT,
                                                      "low": {"type": ["number", "null"],
@@ -541,7 +544,7 @@ def routes(depot: Depot, jobs: Jobs) -> list[Route]:
                  "properties": {"filter": text_filter, "change": {"type": "integer", "minimum": 0,
                                                                   "description": "the change number the page showing "
                                                                   "the filter was read at (a search's change)"},
-                                "unticked": {**NAMES, "description": "ids the person left out by hand"}}}
+                                "unticked": {**IDENTIFIERS, "description": "ids the person left out by hand"}}}
     left = {"type": "object", "additionalProperties": {"type": "integer"},
             "description": "how many texts the operation left out, by reason"}
     job_answer = {"type": "object", "required": ["id", "kind", "state", "stages", "started", "ended", "answer",
@@ -598,7 +601,7 @@ def routes(depot: Depot, jobs: Jobs) -> list[Route]:
               body={"type": "object", "required": ["licenses", "declaration"],
                     "properties": {"text": {"type": "string"}, "kind": TEXT, "content": {},
                                    "licenses": {**NAMES, "minItems": 1}, "notice": nullable, "title": nullable,
-                                   "authors": {"type": ["array", "null"], "items": TEXT}, "tags": NAMES,
+                                   "authors": {**NAMES, "type": ["array", "null"]}, "tags": NAMES,
                                    "address": nullable, "declaration": DECLARATION}}, answer=ID),
         Route("GET", "/api/texts/{id}", show, "one text or item as it is now, with its status, its notice's text, its "
               "decisions, how many revisions and content versions it has, and whether it belongs to the upstream this depot follows, which alone changes it (depot "
@@ -619,7 +622,7 @@ def routes(depot: Depot, jobs: Jobs) -> list[Route]:
               "whose reason names each credit's old and new value, and the decisions before it keep counting; a snapshot keeps the revision it holds and "
               "its tags as of it; refused when nothing changes: the decision's id and its reason",
               body={"type": "object", "required": ["declaration"],
-                    "properties": {"title": nullable, "authors": {"type": ["array", "null"], "items": TEXT},
+                    "properties": {"title": nullable, "authors": {**NAMES, "type": ["array", "null"]},
                                    "tags": NAMES, "address": nullable, "notice": nullable,
                                    "declaration": DECLARATION}},
               answer={"type": "object", "required": ["decision", "reason"]}),
@@ -653,9 +656,9 @@ def routes(depot: Depot, jobs: Jobs) -> list[Route]:
               "scores stay as they are is left out, and the change is refused when every text is: the decision's "
               "id, its reason, how many texts changed and how many were left out",
               body={"type": "object", "required": ["texts", "declaration"],
-                    "properties": {"texts": {"type": "array", "minItems": 1, "items": {
+                    "properties": {"texts": {"type": "array", "minItems": 1, "maxItems": NAMED, "items": {
                         "type": "object", "required": ["id"], "additionalProperties": False,
-                        "properties": {"id": TEXT, "scores": {"type": "array", "items": {
+                        "properties": {"id": TEXT, "scores": {"type": "array", "maxItems": WORDS, "items": {
                             "type": "object", "required": ["name", "value", "content_version"],
                             "additionalProperties": False,
                             "properties": {"name": TEXT, "value": {"type": "number"},
@@ -925,7 +928,7 @@ def routes(depot: Depot, jobs: Jobs) -> list[Route]:
         Route("POST", "/api/erasures", erase, "ask to erase passages of texts, or whole texts or items, under review "
               "(depot erase)",
               body={"type": "object", "required": ["reason", "needles", "declaration"],
-                    "properties": {"reason": TEXT, "needles": {"type": "array", "minItems": 1, "items": needle},
+                    "properties": {"reason": TEXT, "needles": {"type": "array", "minItems": 1, "maxItems": PASSAGES, "items": needle},
                                    "declaration": DECLARATION}}, answer=ID),
         Route("POST", "/api/erasures/decisions", decide_erasures, "the same decision, admitted or refused, on each "
               "erasure request named, with an optional public reason, every request checked before any is decided; "
@@ -946,13 +949,14 @@ def routes(depot: Depot, jobs: Jobs) -> list[Route]:
               "the ids of the texts whose every version is wanted",
               body={"type": "object", "required": ["table"],
                     "properties": {"table": {"enum": list(follow.TABLES)},
-                                   "ranges": {"type": ["object", "null"], "additionalProperties": {
+                                   "ranges": {"type": ["object", "null"], "maxProperties": PASSAGES, "additionalProperties": {
                                        "type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2}},
-                                   "after": {"type": ["array", "null"]}, "texts": {"type": "array", "items": TEXT}}}),
+                                   "after": {"type": ["array", "null"], "maxItems": 10},
+                                   "texts": {"type": "array", "items": TEXT, "maxItems": ENTRIES}}}),
         Route("POST", "/api/follow/parts", follow_parts, "for a clone or a pull: the parts named ([text id, hash in "
               f"hexadecimal], at most {follow.PARTS_KEYS}), each a JSON line {{id, hash, change, size}} then its "
               "stored value (size bytes, compressed), or {id, hash, missing: true} for one an erasure cut",
               body={"type": "object", "required": ["keys"],
-                    "properties": {"keys": {"type": "array", "items": {
+                    "properties": {"keys": {"type": "array", "maxItems": ENTRIES, "items": {
                         "type": "array", "items": TEXT, "minItems": 2, "maxItems": 2}}}}),
     ]

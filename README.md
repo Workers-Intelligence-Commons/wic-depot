@@ -156,7 +156,7 @@ folder. `.env.example` lists them all, with those of the containers.
 | `DEPOT_URL` | the public address of the depot's web app |
 | `DEPOT_HOSTS` | the names a request may be sent to besides `localhost`, the loopback addresses and the host of `DEPOT_URL`, separated by commas: a request sent to another name is refused, so that no page of another site reaches the depot through your browser |
 | `DOCK`, `DOCK_TOKEN` | the address of a [wic-dock](https://github.com/Workers-Intelligence-Commons/wic-dock), and the token it knows the depot by: it keeps the backups and the models of the Translate button |
-| `DEPOT_REQUEST_SECONDS`, `DEPOT_REQUEST_BYTES`, `DEPOT_WORKER_BYTES`, `DEPOT_LISTING_BYTES`, `DEPOT_BODY_BYTES`, `DEPOT_CHOICE_SECONDS`, `DEPOT_CONNECTIONS` | the limits of what a request takes |
+| `DEPOT_REQUEST_SECONDS`, `DEPOT_REQUEST_BYTES`, `DEPOT_WORKER_BYTES`, `DEPOT_LISTING_BYTES`, `DEPOT_BODY_BYTES`, `DEPOT_CHOICE_SECONDS`, `DEPOT_WRITE_SECONDS`, `DEPOT_CONNECTIONS` | the limits of what a request takes |
 
 ## Documents
 

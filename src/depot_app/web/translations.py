@@ -28,7 +28,7 @@ from depot import errors
 from depot.web import urlopen
 
 from .. import dock, shared
-from .server import Route, Stream
+from .asking import Route, Stream
 
 RECORDS = "https://firefox.settings.services.mozilla.com/v1/buckets/main/collections/translations-models/records"
 ATTACHMENTS = "https://firefox-settings-attachments.cdn.mozilla.net/"
@@ -148,8 +148,9 @@ def translation_routes(refusals) -> list[Route]:
               "browser with them, and nothing of a translation is written",
               answer={"type": "object", "required": ["pairs"],
                       "properties": {"pairs": {"type": "array", "items": {
-                          "type": "object", "required": ["from", "to", "version", "files"]}}}}),
+                          "type": "object", "required": ["from", "to", "version", "files"]}}}}, here=True),
         Route("GET", "/api/translations/files/{sha256}", model_file, "one file of a translation model that "
               "GET /api/translations lists, by its sha256: fetched from Mozilla the first time, checked, then kept "
-              "on the dock and served from it, for browsers to keep a year", answer={"type": "string", "format": "binary"}),
+              "on the dock and served from it, for browsers to keep a year", answer={"type": "string", "format": "binary"},
+              here=True),
     ]

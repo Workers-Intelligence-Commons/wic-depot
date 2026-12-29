@@ -277,10 +277,12 @@ class Reader:
     """Reads parts of texts from the depot's parts table through a
     connection (depot.database), which `connection()` gives each time
     it is asked: the one of the thread that reads. With a cache, a part's
-    bytes are taken from it when it holds them, and kept in it once read."""
+    bytes are taken from it when it holds them, and kept in it once read.
+    also: another table of parts (id, hash, value), read for those the
+    depot's does not hold."""
 
-    def __init__(self, connection, cache: Cache | None = None):
-        self.connection, self.cache = connection, cache
+    def __init__(self, connection, cache: Cache | None = None, also: str | None = None):
+        self.connection, self.cache, self.also = connection, cache, also
 
     def values(self, text: str, hashes: Iterable[bytes]) -> dict[bytes, str]:
         """{hash: its text} of the parts of the text named."""
@@ -299,13 +301,14 @@ class Reader:
         asked = [one for one in wanted if one not in values]
         if not asked:
             return values
-        for hash_, value in self.connection().execute(
-                "SELECT hash, value FROM parts WHERE id = ? AND hash IN (SELECT unhex(value) FROM json_each(?))",
-                (text, json.dumps([one.hex() for one in asked]))):
-            hash_, value = bytes(hash_), unpacked(value)
-            values[hash_] = value
-            if keep and self.cache is not None:
-                self.cache.put(text, hash_, value)
+        for table in ("parts", self.also) if self.also else ("parts",):
+            for hash_, value in self.connection().execute(
+                    f"SELECT hash, value FROM {table} WHERE id = ? AND hash IN (SELECT unhex(value) FROM json_each(?))",
+                    (text, json.dumps([one.hex() for one in asked if one not in values]))):
+                hash_, value = bytes(hash_), unpacked(value)
+                values[hash_] = value
+                if keep and self.cache is not None:
+                    self.cache.put(text, hash_, value)
         missing = [one for one in asked if one not in values]
         if missing:
             raise NoPart(f"the depot holds no part {missing[0].hex()} of the text {text}")

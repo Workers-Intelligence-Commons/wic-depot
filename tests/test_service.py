@@ -21,7 +21,8 @@ from depot import About, Declaration, Depot, NewText, api, pieces
 from depot.schema import LONG
 from depot_app.v1.workers import READERS, THREADS, Workers
 from depot_app.v1.wire import zstd_allowed
-from depot_app.web.server import Route, make_server
+from depot_app.web.asking import Route
+from depot_app.web.server import make_server
 from described import Description
 
 ME = Declaration("Ada Lovelace", "ada@example.org", True)

@@ -9,7 +9,7 @@ import threading
 import time
 
 import pytest
-from running import PERSON, running
+from running import PERSON, children, running
 
 from depot import About, Depot, NewText, follow
 from depot.errors import DepotError, UpstreamUnreachable
@@ -205,7 +205,8 @@ def test_a_full_disk_refuses_writes_keeps_reads_and_loses_nothing_said_done(make
         _, hard = resource.prlimit(service.process.pid, resource.RLIMIT_FSIZE)
         refused = 0
         for room in range(0, 60_000, 4_000):
-            resource.prlimit(service.process.pid, resource.RLIMIT_FSIZE, (size + room, hard))
+            for pid in (service.process.pid, *children(service.process.pid)):  # those that write among them
+                resource.prlimit(pid, resource.RLIMIT_FSIZE, (size + room, hard))
             for number in range(3):
                 status, _, answer = service.ask("POST", "/api/texts", {
                     "text": f"{room} {number} " + "x" * 3000, "licenses": ["CC0-1.0"], "declaration": PERSON})
@@ -217,7 +218,8 @@ def test_a_full_disk_refuses_writes_keeps_reads_and_loses_nothing_said_done(make
             assert service.ask("GET", "/v1/health")[0] == 204
             assert service.ask("GET", f"/api/texts/{kept[0]}")[0] == 200
         assert refused, "the disk was never full"
-        resource.prlimit(service.process.pid, resource.RLIMIT_FSIZE, (hard, hard))
+        for pid in (service.process.pid, *children(service.process.pid)):
+            resource.prlimit(pid, resource.RLIMIT_FSIZE, (hard, hard))
         kept.append(service.add("after"))
     after = Depot.open(depot.address)
     assert {row["id"] for row in after.sql("SELECT id FROM texts")} == set(kept)

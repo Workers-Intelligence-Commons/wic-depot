@@ -3,18 +3,19 @@
 by length), each in a process of its own, so the web app keeps the other
 cores and answers while a job runs.
 
-The jobs run in four lanes, one job at a time in each (LANES): the write
+The jobs run in five lanes, one job at a time in each (LANES): the write
 lane runs the writes over many texts (decisions, licenses, scores, tags),
 each choosing its texts, then holding the depot's write lock while it
 writes; the condition lane (CONDITION) runs those whose texts a person's own
-SQL or search chooses, which may take the whole time a choice has, so that
-none of them holds back the others; the heavy lane makes the snapshots, each holding the write lock for one short
+SQL chooses, which may take the whole time a choice has, and the search lane
+(SEARCH) those the words of a search choose, so that neither holds back the
+others; the heavy lane makes the snapshots, each holding the write lock for one short
 transaction at its end; the read lane runs the reads that make what a page
 shows, kept in the jobs' folder and written nowhere in the depot (a
 snapshot's order by length, depot_app.web.snapshots). So a snapshot never
 holds back a decision over many texts nor the strip of a snapshot, and a
 write run in the request waits only for the write lane and for a write of
-the condition lane that chose its texts (writing).
+the condition and search lanes that chose its texts (writing).
 
 A job's process ends with the web app's, however that one ended
 (depot_app.processes), and holds a lock on a file of the jobs' folder while
@@ -77,7 +78,7 @@ from depot import Depot, errors
 from depot.depot import location
 
 from .processes import bound
-from .readers import Readers, chosen_by
+from .readers import chosen_by
 
 try:
     import fcntl
@@ -90,7 +91,8 @@ POLL = 0.5  # seconds between two looks of the runner at the queue and at a runn
 PROGRESS_EVERY = 1.0  # seconds between two writes of a job's progress
 LANES = {"write": "write", "snapshot": "heavy", "sizes": "read"}  # by kind
 KINDS = tuple(LANES)
-CONDITION = "condition"  # the lane of the writes whose texts a person's SQL or search chooses
+CONDITION = "condition"  # the lane of the writes whose texts a person's SQL chooses
+SEARCH = "search"  # the lane of the writes whose texts the words of a search choose
 CHOOSING = "selecting the texts"  # the stage of a write that holds no lock yet (depot.depot)
 ENDING = 10.0  # seconds a job's process may take to end once told to, or to be gone when the web app starts
 KINDS_GONE = ("vocabulary", "corpus")  # the kinds of jobs the web app ran once and runs no more
@@ -312,7 +314,7 @@ def _work(path: str, address: str, job: str, statuses: dict, choice_seconds: flo
             work = work_folder(address)
             kwargs = {**kwargs, "job": Job(path, job, work, row["key"])}
         depot = Depot.open(address)
-        depot.selector = chosen_by(depot, Readers(address, choice_seconds))
+        depot.selector = chosen_by(depot, choice_seconds)
         answer = operation(depot, *args, progress=progress, **kwargs)
     except Exception as error:
         status = next((code for kind, code in statuses.items() if isinstance(error, kind)), None)
@@ -341,7 +343,8 @@ class Jobs:
         self._stop = threading.Event()
         # set by add() and stop(), so a lane's runner takes a job queued in this process at once instead of at its
         # next look at the queue (POLL), which a job queued by another process still waits for
-        self._wake = {lane: threading.Event() for lane in (*dict.fromkeys(LANES.values()), CONDITION)}
+        self._wake = {lane: threading.Event() for lane in (*dict.fromkeys(LANES.values()), CONDITION, SEARCH)}
+        self.queued = lambda lane: self._wake[lane].set()  # called with the lane of each job queued here
         with connected(self.path):
             pass
 
@@ -372,8 +375,12 @@ class Jobs:
                         (job, number, kind, lane, title, key, None,
                          None if target is None else json.dumps(target), _named(operation),
                          pickle.dumps((args, kwargs)), time.time()))
-        self._wake[lane].set()
+        self.queued(lane)
         return self.state(job)
+
+    def wake(self, lane: str):
+        """Have the lane's runner look at the queue now, for a job another process queued."""
+        self._wake[lane].set()
 
     def open_job(self, kind: str, key: str | None = None) -> dict | None:
         """The job of that kind queued or running for the key (a sizes job's
@@ -443,14 +450,14 @@ class Jobs:
 
     def writing(self) -> bool:
         """Whether a job of the write lane is queued or running, or one of
-        the condition lane past the choice of its texts: the jobs of the
+        the condition or search lanes past the choice of its texts: the jobs of the
         heavy lane hold the depot's write lock for no more than a short
         transaction, and a write that chooses its texts holds none, so a
         write run in the request waits for none of them."""
         with connected(self.path) as con:
             return con.execute("SELECT 1 FROM jobs WHERE lane = 'write' AND state IN ('queued', 'running') OR "
-                               "lane = ? AND state = 'running' AND coalesce(json_extract(stages, '$[#-1].stage'), ?) "
-                               "<> ?", (CONDITION, CHOOSING, CHOOSING)).fetchone() is not None
+                               "lane IN (?, ?) AND state = 'running' AND coalesce(json_extract(stages, '$[#-1].stage'), ?) "
+                               "<> ?", (CONDITION, SEARCH, CHOOSING, CHOOSING)).fetchone() is not None
 
     def erased_since(self, snapshot: str, last_erasure: int) -> dict | None:
         """What erased_kept kept for the snapshot (its id) while the depot's

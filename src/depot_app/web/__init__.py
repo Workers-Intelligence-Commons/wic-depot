@@ -9,6 +9,8 @@ subcommands:
                 description (/api/openapi.json)
     ui.py       builds the interface (ui/ of the package) with Bun when its
                 sources are newer than the last build
+    asking.py   one request of the pages answered: its body, its route
+    pages.py    the processes that do so
     routes.py   the routes, one per operation of the subcommands it serves
     hosts.py    the names the service answers to
     queue.py    the routes over the jobs' queue
@@ -17,8 +19,7 @@ subcommands:
     translations.py  the language pairs and model files behind the
                 Texts page's translation, fetched from Mozilla
 
-The processes that run a person's SQL, under a time limit and a memory cap,
-are depot_app.readers', which the jobs use too.
+A person's SQL is read as depot_app.readers says, which the jobs use too.
 
 A page is one TypeScript file in ui/src/pages/, over the routes.
 """
@@ -34,6 +35,7 @@ from ..jobs import Jobs
 from ..shared import env_file, opened, public_url
 from ..v1.workers import Workers
 from . import hosts, ui
+from .pages import Pages
 from .routes import STATUSES, routes
 from .server import make_server
 
@@ -78,7 +80,8 @@ def _served(port: int, host: str) -> int:
             static = None
         jobs = Jobs(depot.address, STATUSES, found.choice_seconds)
         workers = Workers(depot.address, found)
-        server = make_server(routes(depot, jobs), static, port, host, workers, own, found)
+        pages = Pages(depot.address, found, jobs.wake)
+        server = make_server(routes(depot, jobs, None), static, port, host, workers, own, found, pages)
     except (DepotError, OSError) as error:
         say(f"depot serve: {type(error).__name__}: {error}", ERROR)
         return 1
@@ -86,6 +89,7 @@ def _served(port: int, host: str) -> int:
     say(f"depot serve: {depot.address} on http://{shown}:{server.server_address[1]}/ (Ctrl+C stops it)")
     try:
         workers.start()
+        pages.start()
         jobs.start()
         server.serve_forever()
     except KeyboardInterrupt:
@@ -93,5 +97,6 @@ def _served(port: int, host: str) -> int:
     finally:
         jobs.stop()
         workers.stop()
+        pages.stop()
         server.server_close()
     return 0

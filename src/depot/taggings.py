@@ -72,14 +72,20 @@ def put(con, number: int, given: str):
     has exactly those tags from the change number on: it leaves those it
     has that the array does not name and joins those it names that it
     lacks."""
+    con.execute("CREATE TEMP TABLE IF NOT EXISTS tags_wanted (text TEXT NOT NULL, tag TEXT NOT NULL, "
+                "PRIMARY KEY (text, tag)) WITHOUT ROWID")
+    con.execute("DELETE FROM temp.tags_wanted")
+    con.execute("INSERT OR IGNORE INTO temp.tags_wanted (text, tag) SELECT s.id, j.value "
+                f"FROM ({given}) s, json_each(s.tags) j")
     pairs(con)
     con.execute(f"INSERT INTO {PAIRS} (text, tag) SELECT g.text, g.tag FROM ({given}) s "
-                "CROSS JOIN taggings g ON g.text = s.id AND g.left_change IS NULL "
-                "WHERE g.tag NOT IN (SELECT value FROM json_each(s.tags))")
+                "CROSS JOIN taggings g ON g.text = s.id AND g.left_change IS NULL WHERE NOT EXISTS "
+                "(SELECT 1 FROM temp.tags_wanted w WHERE w.text = g.text AND w.tag = g.tag)")
     _take(con, number)
     pairs(con)
-    con.execute(f"INSERT OR IGNORE INTO {PAIRS} (text, tag) SELECT s.id, j.value FROM ({given}) s, json_each(s.tags) j")
+    con.execute(f"INSERT INTO {PAIRS} (text, tag) SELECT text, tag FROM temp.tags_wanted")
     _give(con, number)
+    con.execute("DELETE FROM temp.tags_wanted")
     con.execute(f"DELETE FROM {PAIRS}")
     copy(con, f"SELECT id FROM ({given})")
 

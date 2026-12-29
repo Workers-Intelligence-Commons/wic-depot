@@ -70,9 +70,21 @@ at most 100 MB, and the app has 100 seconds to answer.
 
 The app has limits of its own, whoever asks, which `openapi.yaml` says for
 the routes under `/v1/`: an answer that does not begin within 90 seconds is
-refused, and its work stops when its caller leaves. A person's SQL runs in a
-process of its own, with 2 GiB of memory: 60 seconds for a read, 10 minutes
-for the choice of the texts of a write, which holds back no other write.
+refused, and its work stops when its caller leaves. The pages' requests are
+read, checked and answered by processes of their own, never by the one that
+receives them: a request takes 60 seconds and 2 GiB of memory at most (4 GiB
+or more for a body of over 1 MiB), and stops when its caller leaves. Four
+answer what a page asks, two the large bodies and what lasts more than 5
+seconds, three a person's SQL, and two the clones and the pulls: each kind
+waits only for its own. A list of a body holds at most 1,000 words about a
+text (tags, authors, licenses, scores), 10,000 passages to erase or 350,000
+texts, and a body at most 100 lists and objects one inside the other. What a
+write checks is checked before it takes the write lock; once it has it, it
+goes to its end, 15 minutes at most (`DEPOT_WRITE_SECONDS`).
+
+A person's SQL has 10 minutes to choose the texts of a write
+(`DEPOT_CHOICE_SECONDS`). Those choices run one at a time, so one that lasts
+holds back the other writes that an SQL condition chooses, and no other.
 
 The app answers only a request sent to one of its own names, those of
 `DEPOT_URL` and of this machine, and reads a body only as
@@ -83,10 +95,11 @@ contributes without an account, with that content type.
 ## Jobs and downloads
 
 The web app runs its long work as jobs, each in a process of its own, in
-four lanes that each run one job at a time. The write lane runs the writes
+five lanes that each run one job at a time. The write lane runs the writes
 over many texts (a decision, a license change, a score, a change of tags);
-the condition lane runs the same writes when an SQL condition or a search
-chooses the texts, so that a condition that lasts holds back no other write;
+the condition lane runs the same writes when an SQL condition chooses the
+texts, and the search lane when the words of a search do, so that a
+condition that lasts holds back only the writes another condition chooses;
 the heavy lane makes the snapshots, one at a time; the read lane
 orders a snapshot by the length of its texts, once for good, the first
 time its strip or its size map opens (`POST /api/snapshots/{id}/strip`

@@ -513,7 +513,9 @@ def _spans(segments: Iterable[str], passage: str) -> list[tuple[int, int]]:
     """The places [(start, end)] of passage in the string the segments make
     one after the other, leftmost first and not overlapping, as repeated
     str.find gives them; at most a segment and the passage's length are
-    held at a time."""
+    held at a time. An empty passage is nowhere."""
+    if not passage:
+        return []
     spans, held, offset, at = [], "", 0, 0  # offset: the place of held's first character; at: where to look on
     for segment in segments:
         held += segment
