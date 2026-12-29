@@ -425,13 +425,9 @@ def clone(address: str, to: str, about: About) -> Depot:
         con.execute("INSERT INTO about_revisions (revision, change, name, maintainer, takedown_contact, upstream, "
                     "format) VALUES (1, ?, ?, ?, ?, ?, ?)", (number, about.name, about.maintainer,
                                                              about.takedown_contact, upstream.url, FORMAT))
-    db.close()
-    working.rename(target)
-    waiting = working.with_name(working.name + ".waiting")
-    if waiting.exists():
-        waiting.rename(target.with_name(target.name + ".waiting"))
+    db.mark_full_copy()
+    db.rename(target)
     progress_file.unlink(missing_ok=True)
-    Database(target).mark_full_copy()
     depot = Depot.open(str(target))
     pull(depot)
     return depot

@@ -36,8 +36,8 @@ change before it and the change's time (waiting_name), with `.pending` at
 its end, and the file and the folder are synced. Once the transaction is
 committed the file is renamed without `.pending`: it is final. A crash
 between the two leaves a pending file; the next write (or backup) of any
-process keeps it, renamed, when its change is in the depot, and drops it
-otherwise. It does so holding the write lock, which no other process holds
+process keeps it, renamed, when its change is in the depot, and sets it
+aside otherwise. It does so holding the write lock, which no other process holds
 between writing its pending file and committing.
 
 A failure inside a write rolls the whole transaction back: a refused or
@@ -54,6 +54,13 @@ new timeline (TIMELINE, a random id in the waiting folder), which its
 backups record: a depot restored to an earlier moment numbers its changes
 on from there again, and its timeline keeps them apart from the changes
 of the same numbers the depot it came from made.
+
+The waiting folder is found by its name, and a person may move a depot's
+file without it, or put a file where another one was. So a change file is of
+this depot only when the depot holds the change of its number made at its
+time, to the microsecond (_own): any other is moved to the folder ASIDE of
+the waiting folder, never deleted nor sent, and the log says so. What a
+timeline sent is checked the same way before each backup (depot.backup).
 
 The writing connection keeps a page cache of an eighth of the machine's
 memory, between 256 MiB and 8 GiB (cache_kib), and after each
@@ -87,6 +94,7 @@ import apsw.ext
 
 from . import ids, stopping
 from .errors import BadQuery, DepotExists, NotADepot, TimeLimitReached
+from .lines import WARNING, say
 from .parts import unpack
 from .schema import SQL_STRING, VIEWS, ddl
 
@@ -95,6 +103,7 @@ WAITING = ".waiting"  # what the waiting folder's name adds to the depot file's 
 PENDING, FINAL = ".pending", ".changeset"
 FULL_COPY_NEXT = "full-copy-next"  # the marker of a file made whole: its next backup sends a full copy
 TIMELINE = "timeline"  # the file of the waiting folder that holds the id of the file's timeline
+ASIDE = "set-aside"  # the folder of the waiting folder that keeps the change files of another depot file
 NO_BACKUP = "no-backup"  # the marker of a depot nothing backs up: its writes record no change file
 JOURNAL_LIMIT = 64 << 20
 
@@ -153,6 +162,10 @@ def parse_waiting(name: str) -> tuple[int, int, datetime] | None:
         return None
     return (int(found[1]), int(found[2]),
             datetime.strptime(found[3], "%Y%m%dT%H%M%S.%fZ").replace(tzinfo=UTC))
+
+
+def _same_time(made_at: str | None, at: datetime) -> bool:
+    return made_at is not None and datetime.fromisoformat(made_at) == at
 
 
 def now() -> str:
@@ -221,19 +234,39 @@ class Database:
             shutil.rmtree(self.waiting)
 
     def rename(self, target: Path):
-        """Close the file and give it the name target, its waiting files first, so target is there only once it is
-        whole. DepotExists when target holds a file."""
+        """Close the file, made whole, and give it the name target, with its
+        timeline and its marker first, so target is there only once it is
+        whole. A waiting folder there already is of another file, one lost
+        or removed: its change files are set aside. DepotExists when target
+        holds a file."""
         self.close()  # the last connection writes the WAL into the file and removes it
+        if target.exists():
+            raise DepotExists(f"{target} already exists: a new depot is a new file")
         theirs = target.with_name(target.name + WAITING)
         theirs.mkdir(exist_ok=True)
+        lost = Database(target)
+        lost.set_aside([*theirs.glob("*" + FINAL), *theirs.glob("*" + PENDING)])
+        (theirs / NO_BACKUP).unlink(missing_ok=True)
         for one in (TIMELINE, FULL_COPY_NEXT):
             (self.waiting / one).replace(theirs / one)
         shutil.rmtree(self.waiting)  # its change files: the full copy its first backup sends holds those changes
         sync_folder(theirs)
-        if target.exists():
-            raise DepotExists(f"{target} already exists: a new depot is a new file")
         self.path.rename(target)
         sync_folder(target.parent)
+
+    def set_aside(self, paths: list[Path]):
+        """Move those files of the waiting folder, which hold no change of this depot's file, to a folder of ASIDE,
+        and say so: they may be all that is left of another file's last changes."""
+        if not paths:
+            return
+        kept = self.waiting / ASIDE / f"{datetime.now(UTC):%Y%m%dT%H%M%S}-{secrets.token_hex(4)}"
+        kept.mkdir(parents=True)
+        for path in paths:
+            with contextlib.suppress(FileNotFoundError):
+                path.rename(kept / path.name)
+        for folder in (kept, kept.parent, self.waiting):
+            sync_folder(folder)
+        say(f"{len(paths)} change files beside {self.path} are not of this depot: kept in {kept}, never sent", WARNING)
 
     def mark_full_copy(self):
         """Mark the file as made whole: a new timeline, and a full copy at its next backup."""
@@ -255,7 +288,7 @@ class Database:
             self._settle(con)
             self.mark_full_copy()
             _write_synced(self.waiting / NO_BACKUP, "")
-            for path in self.waiting_files():
+            for path in self._own(con):
                 path.unlink()
             sync_folder(self.waiting)
 
@@ -462,12 +495,29 @@ class Database:
             return
         for path in sorted(self.waiting.glob("*" + PENDING)):
             found = parse_waiting(path.name)
-            held = found is not None and con.execute("SELECT 1 FROM changes WHERE id = ?", (found[0],)).fetchall()
-            if held:
+            held = found is not None and con.execute("SELECT made_at FROM changes WHERE id = ?", (found[0],)).fetchall()
+            if held and _same_time(held[0][0], found[2]):
                 _final(path)
             else:
-                path.unlink(missing_ok=True)
-                sync_folder(self.waiting)
+                self.set_aside([path])
+
+    def _own(self, con: apsw.Connection) -> list[Path]:
+        """The waiting change files of this file's own changes, in order: each named by a change of the depot and its
+        time, to the microsecond. Any other is of another file, and is set aside."""
+        own, others = [], []
+        for path in self.waiting_files():
+            number, _, at = parse_waiting(path.name)
+            held = con.execute("SELECT made_at FROM changes WHERE id = ?", (number,)).fetchall()
+            (own if held and _same_time(held[0][0], at) else others).append(path)
+        self.set_aside(others)
+        return own
+
+    def standing(self) -> tuple[list[Path], dict[int, str]]:
+        """At one moment, with no write under way: (the waiting change files of this file's own changes, in order;
+        {change number: its time} of every change of the depot)."""
+        with self._held_lock() as con:
+            self._settle(con)
+            return self._own(con), dict(con.execute("SELECT id, made_at FROM changes").fetchall())
 
     def checkpoint(self):
         """Fold the WAL into the file and empty it, so no page an erasure
@@ -490,17 +540,17 @@ class Database:
         return sorted((path for path in self.waiting.glob("*" + FINAL) if parse_waiting(path.name)),
                       key=lambda path: parse_waiting(path.name)[0])
 
-    def copy_to(self, target: Path) -> int:
+    def copy_to(self, target: Path) -> tuple[int, str]:
         """A consistent full copy of the file into target, a new file, made
         with SQLite's backup in one step while writers go on: the number of
-        the last change it holds."""
+        the last change it holds, and its time."""
         source = self.connect()
         try:
             copy = apsw.Connection(str(target))
             try:
                 with copy.backup("main", source, "main") as step:
                     step.step(-1)
-                return copy.execute("SELECT coalesce(max(id), 0) FROM changes").fetchall()[0][0]
+                return copy.execute("SELECT id, made_at FROM changes ORDER BY id DESC LIMIT 1").fetchall()[0]
             finally:
                 copy.close()
         finally:

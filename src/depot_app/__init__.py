@@ -14,6 +14,9 @@ and items, the decisions on them, its snapshots and erasures.
                                           stored; the first run, one after a clone, an upgrade or a restore,
                                           and --full also send a full copy of the file; the app never removes
                                           a backup, and a timer outside it says how often it runs
+    depot backup --check              the same, then the backups restored beside the depot's file, which
+                                          takes twice its room, every row compared, and what was restored
+                                          removed: exit code 0 when they give the depot back
     depot backup --off                nothing backs the depot up: its writes record no change file and
                                           the waiting ones are deleted, until its next backup, which sends
                                           a full copy
@@ -199,6 +202,7 @@ import sys
 from pathlib import Path
 
 from depot import About, Declaration, Depot, NewText, backup, clone, pull, restore
+from depot.backup import check as check_backups
 from depot.errors import DepotError
 from depot.filters import literal
 from depot.kinds import PLAIN
@@ -237,6 +241,10 @@ def cmd_backup(args):
         depot.db.backup_off()
         say(f"{depot.address}: its writes record no change file until its next backup, which sends a full copy; "
             "its waiting change files are deleted")
+        return 0
+    if args.check:
+        change = check_backups(depot, dock.named(env_file()))
+        say(f"{depot.address}: its backups give back every row it holds at its change {change}")
         return 0
     record = backup(depot, dock.named(env_file()), full=args.full)
     full = record["full"]
@@ -547,6 +555,9 @@ def parser() -> argparse.ArgumentParser:
     cloning.set_defaults(run=cmd_clone)
     backing = commands.add_parser("backup", help="send the depot's waiting change files, and a full copy when one "
                                                  "is due, onto the dock")
+    backing.add_argument("--check", action="store_true",
+                         help="send what waits, restore the backups beside the depot's file, compare every row, and "
+                              "remove what was restored; it takes twice the room of the file")
     backing.add_argument("--full", action="store_true", help="send a new full copy of the file too")
     backing.add_argument("--off", action="store_true",
                          help="nothing backs this depot up: its writes record no change file and the waiting ones "

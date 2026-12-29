@@ -36,6 +36,17 @@ settings (a deleted row's bytes overwritten), and renamed once whole. The
 restored depot starts a timeline of its own, and its next backup sends a
 full copy.
 
+A person may put a depot's file where another one was, whose waiting folder
+is still there with its timeline. So each run first checks what it is about
+to say done: that every change file and full copy the timeline sent is of
+this depot (_of), else it starts another timeline, and that the last full
+copy with the change files after it, sent and waiting, reaches the depot's
+last change (_reach), else it sends a full copy. A run that ends can then be
+restored to the depot's content. A restore refuses a timeline in which two
+depots sent a change of the same number, as the versions before did not
+check it. `depot backup --check` (check) restores the backups beside the
+depot and compares every row.
+
 `depot backup --off` (depot.database: Database.backup_off) marks a
 depot that nothing backs up: its writes record no change file and its
 waiting change files are deleted. Its next backup turns the recording back
@@ -60,10 +71,11 @@ from pathlib import Path
 
 import apsw
 
-from .database import FULL_COPY_NEXT, WRITER, Database, now, parse_waiting
+from .database import FULL_COPY_NEXT, WAITING, WRITER, Database, now, parse_waiting
 from .depot import Depot, format_of, location
 from .errors import BackupRefused, DepotExists, NotFound, OtherFormat
-from .schema import FORMAT
+from .lines import WARNING, say
+from .schema import FORMAT, KEYS
 
 FOLDER = "backups"
 RESTORING = ".restoring"
@@ -79,20 +91,26 @@ def backup(depot: Depot, dock, full: bool = False) -> dict:
     if not db.recording():
         db.backup_on()  # before the full copy, so every change after the copy has its change file
         full = True
-    db.settle()
     timeline = db.timeline()
-    waiting = sorted(db.waiting_files(), key=lambda path: parse_waiting(path.name)[0])
+    waiting, held = db.standing()
+    sent = [one for one in _records(dock, name) if one["timeline"] == timeline]
+    if sent and not _of(sent, held):
+        db.mark_full_copy()
+        timeline = db.timeline()
+        say(f"what the dock holds of the timeline of {db.path} is not all of this depot: this backup starts another "
+            "timeline, with a full copy", WARNING)
     marker = db.waiting / FULL_COPY_NEXT
-    full = full or marker.exists() or not any(one["timeline"] == timeline for one in _records(dock, name))
+    full = full or marker.exists() or not sent or not _reach(sent, waiting, max(held))
     made_at = now()
     stamp = _stamp(made_at)
     record = {"depot": name, "timeline": timeline, "made_at": made_at, "full": None, "changes": []}
     if full:
         with tempfile.TemporaryDirectory(prefix=f".{db.path.name}.backup-", dir=db.path.parent) as folder:
             copy = Path(folder) / "depot.sqlite"
-            change = db.copy_to(copy)
+            change, at = db.copy_to(copy)
             stored = dock.put_from(f"{base}/full/{change:012d}-{stamp}.sqlite", copy)
-            record["full"] = {"key": stored["key"], "sha256": stored["sha256"], "change": change, "made_at": made_at}
+            record["full"] = {"key": stored["key"], "sha256": stored["sha256"], "change": change, "made_at": made_at,
+                              "at": at}
     for path in waiting:
         number, previous, at = parse_waiting(path.name)
         stored = dock.put_from(f"{base}/changes/{path.name}", path)
@@ -104,6 +122,62 @@ def backup(depot: Depot, dock, full: bool = False) -> dict:
     if full:
         marker.unlink(missing_ok=True)
     return record
+
+
+def _of(sent: list[dict], held: dict[int, str]) -> bool:
+    """Whether everything the runs of a timeline sent is of the depot whose
+    changes are held ({number: time}): each change file by its number and its
+    time, each full copy by those of its last change. A copy sent before
+    records said that time is known by the change file of the same number, or
+    by the one that followed it."""
+    changes = {one["number"]: one for record in sent for one in record["changes"]}
+    if any(one["number"] not in held or _time(held[one["number"]]) != _time(one["made_at"])
+           for record in sent for one in record["changes"]):
+        return False
+    after = {one["previous"] for one in changes.values()}
+    return all(held.get(full["change"]) == full["at"] if full.get("at") else full["change"] in after | set(changes)
+               for full in (record["full"] for record in sent) if full is not None)
+
+
+def _reach(sent: list[dict], waiting: list[Path], last: int) -> bool:
+    """Whether the last full copy of a timeline, then the change files sent and waiting, each following the one
+    before it, give the change last."""
+    current = max((record["full"]["change"] for record in sent if record["full"] is not None), default=None)
+    if current is None:
+        return False
+    follow = {one["number"]: one["previous"] for record in sent for one in record["changes"]}
+    follow |= {number: previous for number, previous, _ in (parse_waiting(path.name) for path in waiting)}
+    for number in sorted(one for one in follow if one > current):
+        if follow[number] != current:
+            return False
+        current = number
+    return current == last
+
+
+def check(depot: Depot, dock) -> int:
+    """Whether the dock's backups give this depot back: a backup, then a
+    restore beside the depot's file of a moment the depot was copied at, and
+    every row of the two compared. The change number compared; BackupRefused
+    when they differ. It takes the room of the depot's file twice."""
+    backup(depot, dock)
+    with tempfile.TemporaryDirectory(prefix=f".{depot.db.path.name}.check-", dir=depot.db.path.parent) as folder:
+        copy = Path(folder) / "copy.sqlite"
+        change, _ = depot.db.copy_to(copy)
+        backup(depot, dock)
+        found = restore(dock, str(Path(folder) / "restored.sqlite"), str(change), depot.name())
+        con = found.db.connect()
+        try:
+            con.execute("ATTACH ? AS copy", (str(copy),))
+            apart = [table for table in KEYS if any(con.execute(
+                f"SELECT 1 FROM (SELECT * FROM {one}.{table} EXCEPT SELECT * FROM {other}.{table}) LIMIT 1").fetchall()
+                for one, other in (("main", "copy"), ("copy", "main")))]
+        finally:
+            con.close()
+            found.db.close()
+    if apart:
+        raise BackupRefused(f"the backups of {depot.name()} at its change {change} do not give the depot back: "
+                            f"{', '.join(apart)} differ; run `depot backup --full`, then check again")
+    return change
 
 
 def restore(dock, to: str, at: str | None = None, name: str | None = None) -> Depot:
@@ -123,14 +197,15 @@ def restore(dock, to: str, at: str | None = None, name: str | None = None) -> De
     number, moment = _moment(at)
     records = _timeline(records, number, moment)
     fulls = [one["full"] for one in records if one["full"] is not None]
-    changes = {}
+    changes, twice = {}, set()
     for one in records:
         for change in one["changes"]:
-            changes.setdefault(change["number"], change)
+            if changes.setdefault(change["number"], change)["made_at"] != change["made_at"]:
+                twice.add(change["number"])
 
     def before(one, key="change"):
         return one[key] <= number if number is not None else (moment is None or _time(one["made_at"]) <= moment)
-    chosen = max((one for one in fulls if before(one)), key=lambda one: one["change"], default=None)
+    chosen = max((one for one in fulls if before(one)), key=lambda one: (one["change"], one["made_at"]), default=None)
     if chosen is None:
         raise BackupRefused(f"the backups of {name} hold no full copy at or before {at}")
     chain, current = [], chosen["change"]
@@ -140,6 +215,9 @@ def restore(dock, to: str, at: str | None = None, name: str | None = None) -> De
             continue
         if not before(change, "number"):
             break
+        if found in twice:
+            raise BackupRefused(f"the backups of {name} hold two changes {found}, of two depots that sent theirs as "
+                                f"one: nothing past the change {current} can be told apart, so nothing is restored")
         if change["previous"] != current:
             raise BackupRefused(f"the backups of {name} lack the change after {current} (the next one sent is "
                                 f"{found}, which follows {change['previous']}): nothing is restored")
@@ -150,6 +228,7 @@ def restore(dock, to: str, at: str | None = None, name: str | None = None) -> De
     working = target.with_name(target.name + RESTORING)
     copies = target.with_name(target.name + RESTORING + "-copies")
     _remove(working, copies)
+    shutil.rmtree(working.with_name(working.name + WAITING), ignore_errors=True)
     try:
         copies.mkdir(parents=True)
         dock.fetch_into(chosen, working)
@@ -176,8 +255,9 @@ def restore(dock, to: str, at: str | None = None, name: str | None = None) -> De
         _remove(working, copies)
         raise
     shutil.rmtree(copies, ignore_errors=True)
-    working.rename(target)
-    Database(target).mark_full_copy()
+    made = Database(working)
+    made.mark_full_copy()
+    made.rename(target)
     return Depot.open(str(target))
 
 

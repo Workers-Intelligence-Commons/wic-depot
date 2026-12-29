@@ -4,8 +4,9 @@ from pathlib import Path
 import apsw
 import pytest
 
-from depot import Depot, NewText, backup, restore, upgrade
-from depot.database import FULL_COPY_NEXT, PENDING
+from depot import About, Depot, NewText, backup, restore, upgrade
+from depot.backup import check
+from depot.database import ASIDE, FULL_COPY_NEXT, PENDING
 from depot.errors import BackupRefused, DepotExists, OtherFormat
 from depot.filters import Filter
 from depot.schema import KEYS
@@ -180,7 +181,8 @@ def test_a_restore_keeps_no_copy_of_a_passage_erased_after_the_full_copy(make_de
     assert b"secret" not in Path(restored.address).read_bytes()
 
 
-def test_a_restore_without_a_change_of_the_chain_is_refused_and_writes_nothing(make_depot, me, tmp_path, dock):
+def test_a_restore_without_a_change_of_the_chain_is_refused_and_writes_nothing(make_depot, me, tmp_path, dock,
+                                                                              monkeypatch):
     depot = make_depot()
     depot.add([plain("one")], me)
     backup(depot, dock)
@@ -189,11 +191,108 @@ def test_a_restore_without_a_change_of_the_chain_is_refused_and_writes_nothing(m
     depot.add([plain("three")], me)
     [missing] = [path for path in depot.db.waiting_files() if path.name.startswith(f"{lost:012d}-")]
     missing.unlink()
+    monkeypatch.setattr(sys.modules["depot.backup"], "_reach", lambda *_: True)  # a version that did not look
     backup(depot, dock)
 
     with pytest.raises(BackupRefused):
         restore(dock, str(tmp_path / "restored.sqlite"))
     assert not (tmp_path / "restored.sqlite").exists()
+
+    monkeypatch.undo()
+    assert backup(depot, dock)["full"] is not None  # the next backup sees what is missing, and sends the whole depot
+    assert table_rows(restore(dock, str(tmp_path / "restored.sqlite")).address) == table_rows(depot.address)
+
+
+def moved(path: Path, target: Path):
+    """The depot's file alone given another name, as a person does with mv."""
+    con = apsw.Connection(str(path))
+    con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    con.close()
+    path.rename(target)
+
+
+def set_aside(depot: Depot) -> list[bytes]:
+    return sorted(path.read_bytes() for path in (depot.db.waiting / ASIDE).rglob("*") if path.is_file())
+
+
+@pytest.mark.parametrize("unsent", [0, 2])
+@pytest.mark.parametrize("how", ["restored elsewhere then moved", "restored at its place", "an earlier moment moved",
+                                 "a new depot at its place"])
+def test_a_depot_put_where_a_lost_one_was_backs_up_its_own_changes_alone(make_depot, me, tmp_path, dock, how, unsent,
+                                                                             capsys):
+    lost = make_depot()
+    path = Path(lost.address)
+    lost.add([plain("sent")], me)
+    backup(lost, dock)
+    early = lost.change()
+    lost.add([plain("sent later")], me)
+    backup(lost, dock)
+    for n in range(unsent):
+        lost.add([plain(f"never sent {n}")], me)
+    left = sorted(one.read_bytes() for one in lost.db.waiting_files())
+    lost.db.close()
+    for suffix in ("", "-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+
+    at = str(early) if "earlier" in how else None
+    if how == "restored at its place":
+        depot = restore(dock, str(path))
+    elif how == "a new depot at its place":
+        depot = Depot.new(str(path), About(lost.name(), "Ada", "ada@example.org"))
+        depot.add_license("CC0-1.0", "Creative Commons Zero v1.0 Universal", "The CC0 text.")
+    else:
+        elsewhere = restore(dock, str(tmp_path / "elsewhere.sqlite"), at)
+        elsewhere.db.close()
+        moved(tmp_path / "elsewhere.sqlite", path)
+        depot = Depot.open(str(path))
+    for n in range(3):
+        depot.add([plain(f"new {n}")], me)
+        backup(depot, dock)
+        assert table_rows(restore(dock, str(tmp_path / f"again{n}.sqlite")).address) == table_rows(depot.address), n
+    assert set_aside(depot) == left  # every change nobody sent is still there
+    assert bool(left) == ("are not of this depot" in capsys.readouterr().err)
+    assert check(depot, dock) == depot.change()
+
+
+def test_backups_that_do_not_give_the_depot_back_are_told_by_the_check(make_depot, me, tmp_path, dock):
+    depot = make_depot()
+    [text] = depot.add([plain("one")], me)
+    assert check(depot, dock) == depot.change()
+    con = apsw.Connection(depot.address)
+    con.execute("UPDATE texts_revisions SET title = 'written by another program'")  # no change file says it
+    con.close()
+    with pytest.raises(BackupRefused, match="texts_revisions differ"):
+        check(depot, dock)
+    backup(depot, dock, full=True)
+    assert check(depot, dock) == depot.change()
+    assert [one.name for one in Path(depot.address).parent.glob(".*check*")] == []
+
+
+def test_a_timeline_two_depots_wrote_before_backups_were_checked_is_refused(make_depot, me, tmp_path, dock,
+                                                                               monkeypatch):
+    lost = make_depot()
+    path = Path(lost.address)
+    lost.add([plain("sent")], me)
+    backup(lost, dock)
+    elsewhere = restore(dock, str(tmp_path / "elsewhere.sqlite"))
+    lost.add([plain("old")], me)
+    backup(lost, dock)
+    elsewhere.db.close()
+    lost.db.close()
+    moved(path, tmp_path / "lost.sqlite")
+    moved(tmp_path / "elsewhere.sqlite", path)
+    depot = Depot.open(str(path))
+    module = sys.modules["depot.backup"]
+    monkeypatch.setattr(module, "_of", lambda *_: True)
+    monkeypatch.setattr(module, "_reach", lambda *_: True)
+    for n in range(2):
+        depot.add([plain(f"new {n}")], me)
+    backup(depot, dock)
+    with pytest.raises(BackupRefused, match="of two depots"):
+        restore(dock, str(tmp_path / "mixed.sqlite"))
+    monkeypatch.undo()
+    backup(depot, dock)  # the next backup starts again
+    assert table_rows(restore(dock, str(tmp_path / "whole.sqlite")).address) == table_rows(depot.address)
 
 
 def test_a_restore_never_overwrites_a_file(make_depot, me, tmp_path, dock):
