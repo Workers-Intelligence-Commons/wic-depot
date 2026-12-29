@@ -9,6 +9,8 @@ from depot.database import FULL_COPY_NEXT, PENDING
 from depot.errors import BackupRefused, DepotExists, OtherFormat
 from depot.filters import Filter
 from depot.schema import KEYS
+from cutting import cut
+from operations import backed_up
 
 READ = "SELECT id, revision, text, decisions FROM texts ORDER BY id"
 
@@ -240,3 +242,30 @@ def test_a_depot_backed_up_by_nothing_records_no_change_file_until_its_next_back
     backup(depot, dock)
     restored = restore(dock, str(tmp_path / "restored.sqlite"))
     assert table_rows(restored.db.path) == table_rows(depot.db.path)
+
+
+def steps_of(count: int) -> list[int]:
+    """Five steps: one on the way, and the last ones, where the record is written and the files go."""
+    return [count // 2, *range(count - 3, count + 1)]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="it kills a process with a POSIX signal")
+@pytest.mark.parametrize("points", [
+    steps_of, pytest.param(lambda count: range(1, count + 1), marks=pytest.mark.long)], ids=["some", "every"])
+def test_a_backup_killed_at_any_step_loses_no_change(make_depot, me, tmp_path, dock, points):
+    depot = make_depot()
+    [one] = depot.add([plain("one")], me)
+    backup(depot, dock)
+
+    def written(n: int):
+        depot.retag([one], [f"tag{n}"], [], me)
+        depot.add([plain(f"text {n}")], me)
+    written(0)
+    count = 1_000_000 - cut(depot.address, backed_up, 1_000_000)
+    for at in points(count):
+        written(at)
+        cut(depot.address, backed_up, at)  # killed, or done just before that step
+        copy = str(tmp_path / f"after{at}.sqlite")
+        backup(depot, dock)
+        assert table_rows(restore(dock, copy).address) == table_rows(depot.address), at
+        assert list(depot.db.waiting.glob("*.changeset")) == []

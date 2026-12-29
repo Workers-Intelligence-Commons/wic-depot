@@ -1,6 +1,8 @@
 """Operations the tests queue as jobs. A job's process imports its
 operation by name, from this folder, which conftest.py puts on the path."""
 
+import os
+import sys
 import time
 from pathlib import Path
 
@@ -70,3 +72,25 @@ def tagged(depot):
 def added(depot):
     """Three texts added."""
     depot.add([NewText(text=f"new {n}", licenses=("CC0-1.0",)) for n in range(3)], ME)
+
+
+def backed_up(depot):
+    """The depot backed up onto the dock DOCK names."""
+    from depot import backup
+    from depot_app.dock import Dock
+
+    class Told(Dock):
+        """The dock, whose calls are steps where a test may cut the operation (cutting)."""
+
+        def put_from(self, *asked):
+            sys.audit("dock")
+            answer = super().put_from(*asked)
+            sys.audit("dock")
+            return answer
+
+        def put_json(self, *asked):
+            sys.audit("dock")
+            answer = super().put_json(*asked)
+            sys.audit("dock")
+            return answer
+    backup(depot, Told(os.environ["DOCK"], os.environ["DOCK_TOKEN"]))

@@ -14,6 +14,7 @@ import pytest
 
 from depot import NewText
 from depot_app.jobs import Jobs, _lock, _unlock, connected, work_folder
+from cutting import cut
 from operations import ME, added, answered, breathing, decided, erased, snapped, tagged
 from running import FOREVER, PERSON, alive, children, running, until
 
@@ -144,36 +145,6 @@ def test_a_job_whose_process_still_lives_is_not_run_beside_it(make_depot, tmp_pa
     finally:
         again.stop()
     assert list(work_folder(depot.address).glob("*.lock")) == []
-
-
-CUT = """import json, os, signal, sys
-sys.path[:0] = {path!r}
-import apsw
-left = {at}
-def step(*_):
-    global left
-    left -= 1
-    if left == 0:
-        os.kill(os.getpid(), signal.SIGKILL)
-    return True
-WRITES = {{"os.rename", "os.remove", "os.mkdir"}}
-apsw.connection_hooks.append(lambda con: setattr(con, "exec_trace", step))
-sys.addaudithook(lambda event, args: step() if event in WRITES or event == "open" and args[1] and "w" in str(args[1])
-                 else None)
-from depot import Depot
-from operations import {operation} as operation
-operation(Depot.open({address!r}))
-print(json.dumps(left))
-"""
-
-
-def cut(address: str, operation, at: int) -> int | None:
-    """operation run over the depot in a process killed at its step number at, a statement of SQLite or a file
-    written, renamed or removed: how many steps were left, None when it was killed."""
-    script = CUT.format(path=[str(one) for one in sys.path], at=at, operation=operation.__name__, address=address)
-    ended = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120)
-    assert ended.returncode in (0, -signal.SIGKILL), ended.stderr
-    return None if ended.returncode else json.loads(ended.stdout)
 
 
 def state(depot) -> str:
