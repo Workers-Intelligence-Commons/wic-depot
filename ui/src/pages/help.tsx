@@ -89,8 +89,8 @@ export function HelpPage() {
         </p>
         <p>
           The path to a model is: texts are <strong>admitted</strong>; a <strong>snapshot</strong> freezes the set of admitted texts at one
-          moment; an <strong>order</strong>, your file, names a snapshot and says what to take from it; the freight, outside this
-          interface, learns its vocabulary and prepares its corpus; training reads them and records the depot, the snapshot, the order
+          moment; an <strong>order</strong>, your file, names a snapshot and says what to take from it; the programs that
+          train, outside this interface, make its vocabulary and its corpus, and record the depot, the snapshot, the order
           and the code. Daily work on texts never touches a snapshot, so nothing done today can change a model already published.
         </p>
         <p className="small">
@@ -136,7 +136,7 @@ export function HelpPage() {
       </Part>
 
       <Part on="orders" title="Orders: vocabularies and corpora">
-        <p>An order is a JSON file that says how a model is trained; it is yours, kept wherever you keep it. Its data section names a snapshot of this depot (its name, change number and digest), the kinds to take, optional <strong>shares</strong> by tag, a size and a vocabulary. The freight reads it outside this interface (<Cmd>wpt build-resources</Cmd>): it learns the vocabulary, chooses the texts from the snapshot and prepares the corpus, and leaves each on the dock. This depot only gives it the snapshot.</p>
+        <p>An order is a JSON file that says how a model is trained; it is yours, kept wherever you keep it. Its data section names a snapshot of this depot (its name, change number and digest), the kinds to take, optional <strong>shares</strong> by tag, a size and a vocabulary. The program that trains reads it outside this interface: it chooses the texts from the snapshot, then makes the vocabulary and the corpus. This depot only gives it the snapshot.</p>
         <ul>
           <li><strong>Shares</strong> split the plain text by tag, each with a proportion: a plain text counts for the first share whose tag it has, and a plain text no share takes is left out. Without shares, every plain text of the kinds taken is in.</li>
           <li>Conversations and tasks are never a share: every one is in, and they take their own part, the part of the bytes they hold.</li>
@@ -154,12 +154,12 @@ export function HelpPage() {
       </Part>
 
       <Part on="jobs-explained" title="Jobs">
-        <p>Long work runs as jobs in three lanes, each one job at a time, in a queue that survives a restart: the <strong>write</strong> lane (a decision, a tag change or a license change over many texts), the <strong>heavy</strong> lane (making a snapshot) and the <strong>read</strong> lane (ordering a snapshot by size for its strip), so a snapshot never holds up a write. Anyone can start one; only the command <Cmd>depot jobs cancel ID</Cmd>, run where the depot is, cancels a job.</p>
+        <p>Long work runs as jobs in four lanes, each one job at a time, in a queue that survives a restart: the <strong>write</strong> lane (a decision, a tag change or a license change over many texts), the <strong>condition</strong> lane (the same writes, over the texts an SQL condition or a search chooses, which has a limit of time), the <strong>heavy</strong> lane (making a snapshot) and the <strong>read</strong> lane (ordering a snapshot by size for its strip), so a snapshot never holds up a write. Anyone can start one; only the command <Cmd>depot jobs cancel ID</Cmd>, run where the depot is, cancels a job.</p>
       </Part>
 
       <Part on="erasures-explained" title="Erasures">
         <p>An erasure request names passages of texts by their place (from one character to another, in a field for a JSON kind) or a whole text, with a public reason. It never repeats the passage itself.</p>
-        <p>Admitted, it is carried out at once and cannot be undone: every place where the passage appears in that text is cut, in every version of it, snapshots included; a whole text leaves the depot. The depot marks nothing on the dock: a corpus holding the passage goes stale at the freight's next check, so run <Cmd>freight check</Cmd> right after the decision. Refused, the texts stay as they are. Every request is kept.</p>
+        <p>Admitted, it is carried out at once and cannot be undone: every place where the passage appears in that text is cut, in every version of it, snapshots included; a whole text leaves the depot. What was made from the texts before, such as a corpus, is outside the depot: whoever keeps it reads the depot's erasures and makes it again. Refused, the texts stay as they are. Every request is kept.</p>
       </Part>
 
       <Part on="older-models" title="Models trained before snapshots">
@@ -222,7 +222,7 @@ export function HelpPage() {
       </Part>
 
       <Part on="jobs" title="Jobs" page={["jobs"]}>
-        <p>The server's queue in its three lanes, read again every few seconds: the jobs waiting or running in the order they run, then the latest that ended. Each row says what the job does, linked to its snapshot or decision, its state and how long it waited or ran, and what it gave. While a job waits or runs, a mark in the top bar says how many and links here.</p>
+        <p>The server's queue in its four lanes, read again every few seconds: the jobs waiting or running in the order they run, then the latest that ended. Each row says what the job does, linked to its snapshot or decision, its state and how long it waited or ran, and what it gave. While a job waits or runs, a mark in the top bar says how many and links here.</p>
       </Part>
 
       <Part on="erasures" title="Erasures" page={["erasures"]}>

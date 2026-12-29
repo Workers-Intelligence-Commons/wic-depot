@@ -52,7 +52,7 @@ function Overview() {
 
   return (
     <>
-      <PageHead title="Overview" chain="What waits for a decision in this depot, and the chain a model's data goes through here: texts, then snapshots, which an order to the freight names." />
+      <PageHead title="Overview" chain="What waits for a decision in this depot, and the chain a model's data goes through here: texts, then snapshots, which an order names." />
       {!declared(who) && (
         <Notice title="who decides">No name and email set. <a href={settingsHref()}>Set them</a> to decide.</Notice>
       )}

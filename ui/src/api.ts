@@ -32,7 +32,7 @@ export const get = <T,>(path: string) => call<T>("GET", path);
 export const post = <T,>(path: string, body: unknown) => call<T>("POST", path, body);
 
 // A write over a selection of texts, a snapshot and a snapshot's order by
-// size run as jobs of the server's queue (GET /api/jobs/ID), in three lanes
+// size run as jobs of the server's queue (GET /api/jobs/ID), in four lanes
 // that each run one job at a time: write (the writes over a selection),
 // heavy (the snapshots) and read (a snapshot's order by size, for its
 // strip), so a snapshot never holds up a write or a strip. A job is queued,
@@ -43,7 +43,7 @@ export const post = <T,>(path: string, body: unknown) => call<T>("POST", path, b
 // vocabulary trainings and corpus builds the web app once ran.
 export type JobState = "queued" | "running" | "done" | "refused" | "failed" | "cancelled";
 export type JobKind = "write" | "snapshot" | "sizes" | "vocabulary" | "corpus";
-export type Lane = "write" | "heavy" | "read";
+export type Lane = "write" | "condition" | "heavy" | "read";
 export type Job<T> = {
   id: string; kind: JobKind; lane: Lane; title: string; state: JobState; stages: { stage: string; at: number }[];
   progress: Record<string, unknown> | null; key: string | null; recipe: string | null;

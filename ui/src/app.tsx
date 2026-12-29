@@ -27,7 +27,7 @@ export function App() {
     <div className={`wrap${page.full ? " full" : ""}${FRAMED ? " framed" : ""}`}>
       {!FRAMED && <header className="top">
         <a className="home wic-focus" href={href([])} aria-label="Overview of the depot" aria-current={page.path === "" ? "page" : undefined}>
-          <Mark name="wpt" height={24} />
+          <Mark name="wic" height={24} />
           <span className="cue">{about ? about.about.name : "depot"}</span>
         </a>
         <nav ref={nav} aria-label="Pages of the depot" className="pages">

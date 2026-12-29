@@ -1,6 +1,6 @@
 // What every page reads of the depot's snapshots, the same way: a snapshot
 // (GET /api/snapshots) is a name on a change number, the UTC time it was
-// made, with the set of admitted texts then, which an order to the freight
+// made, with the set of admitted texts then, which an order
 // names. This file keeps what the pages read them through: one request per
 // address at a time (shared), read again after a page's own action
 // (pipelineChanged) or a move to another address, and the words and address

@@ -30,7 +30,7 @@ MEANINGS = {
     "conversation": "a conversation in the chat format, which the answer-as-assistant step learns from",
     "task": "a task for agentic training: what it asks, its starting files and its check, which the finish-tasks "
             "steps play",
-    "rating": "a person's pass or fail on one attempt of a wpt eval run, a measure only",
+    "rating": "a person's pass or fail on one attempt of an evaluation, a measure only",
     "probe": "a question the probes test asks a model and the patterns that flag a reply as alarming, a measure only",
 }
 

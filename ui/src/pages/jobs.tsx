@@ -1,5 +1,5 @@
 // Jobs: the server's queue (GET /api/jobs), read again every few seconds, in
-// its three lanes, each running one job at a time: the writes over a
+// its four lanes, each running one job at a time: the writes over a
 // selection of texts, the snapshots, and the reads that order a snapshot by
 // size for its strip, so a snapshot never holds up a write or a strip. Each
 // lane lists every job queued or running, in the order they run, then the
@@ -230,6 +230,7 @@ export function RunningJobs() {
 const LANES: { lane: Lane; title: string; help: string }[] = [
   { lane: "heavy", title: "Snapshots", help: "Making a snapshot, one at a time." },
   { lane: "write", title: "Writes over many texts", help: "A decision, a change of tags or licenses over a selection, one at a time; they never wait for the heavy lane." },
+  { lane: "condition", title: "Writes over the texts a condition chooses", help: "The same writes, over the texts an SQL condition or a search chooses, one at a time. Choosing them has a limit of time, and holds back no other write." },
   { lane: "read", title: "Snapshots ordered by size", help: "Ordering a snapshot by the size of its texts, once for good, the first time its strip or its size map opens; it never waits for the other lanes." },
 ];
 
@@ -271,7 +272,7 @@ function Jobs() {
     <>
       <PageHead title="Jobs"
         meta={jobs?.ok && list.length > 0 ? <><span>{list.filter((j) => j.state === "running").length.toLocaleString("en")} running</span><span>{list.filter((j) => j.state === "queued").length.toLocaleString("en")} waiting</span></> : undefined}
-        chain={<>The long work the server runs, in three lanes of one job at a time: making a <a href={href(["snapshots"])}>snapshot</a> in one; a write over many texts in another; ordering a snapshot by size, for its strip, in the third. A job that ended links to what it made. A job cannot be cancelled here; the command line can, on the depot's machine.</>} />
+        chain={<>The long work the server runs, in four lanes of one job at a time: making a <a href={href(["snapshots"])}>snapshot</a> in one; a write over many texts in another; the same over the texts a condition or a search chooses in the third; ordering a snapshot by size, for its strip, in the last. A job that ended links to what it made. A job cannot be cancelled here; the command line can, on the depot's machine.</>} />
       {!jobs && <Skeleton lines={5} label="Reading the queue" />}
       {jobs && !jobs.ok && <Problems problems={jobs.problems} />}
       {jobs?.ok && LANES.map(({ lane, title, help }) => {

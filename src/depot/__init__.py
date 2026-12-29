@@ -1,6 +1,6 @@
 """The depot: texts and structured items, the decisions on them, erasures
 and snapshots, in one SQLite file (depot.depot). It keeps what people gave
-and decided, and knows nothing of models, tokens, the freight or the dock:
+and decided, and knows nothing of models, tokens or what is made of them:
 code outside it asks it through depot.api alone (docs/api.md).
 
     depot.py     Depot: every change to a depot's tables, under its rules
@@ -20,7 +20,7 @@ code outside it asks it through depot.api alone (docs/api.md).
     licenses.py  the allowed licenses, which admitting a text checks
     kinds.py     the starting kinds of items and the check of an item's content
     follow.py    clone a depot and pull from its upstream, over the upstream's web app
-    backup.py    the change files and full copies sent into the dock, and a restore from them
+    backup.py    the change files and full copies sent to a dock, and a restore from them
     upgrade.py   bringing a depot of an older format up to the code's
     api.py       what code outside the depot asks of it, in values JSON carries (docs/api.md)
     order.py     a snapshot's texts in the order of their export keys, each read at its part's bound

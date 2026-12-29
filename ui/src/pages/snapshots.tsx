@@ -1,6 +1,6 @@
 // Snapshots: the depot's snapshots (GET /api/snapshots), each a name on a
 // change number with the set of texts admitted then, which an order to the
-// freight names, every text at its revision as of that change, so what is
+// program that trains names, every text at its revision as of that change, so what is
 // made from it is the same next year. The depot names a snapshot by the UTC
 // time it is made (YYYY-MM-DDTHH-MM-SSZ). "Make a snapshot" is one
 // confirmation: what it costs shown before the click (GET
@@ -112,7 +112,7 @@ function Snapshots({ query }: { query: URLSearchParams }) {
   return (
     <>
       <PageHead title="Snapshots"
-        chain={<>A snapshot is a change of the depot, named by the time it was made, with the texts admitted then. An order to the freight names one, and reads each text as it was at that change, so what a model was trained on can be checked later. Daily work on the texts never changes a snapshot.</>}
+        chain={<>A snapshot is a change of the depot, named by the time it was made, with the texts admitted then. An order names one, and reads each text as it was at that change, so what a model was trained on can be checked later. Daily work on the texts never changes a snapshot.</>}
         actions={<Button variant={rows?.ok && rows.data.length === 0 ? "primary" : "quiet"} onClick={() => setMaking(true)}>Make a snapshot</Button>} />
       {open.map((j) => <JobLine key={j.id} job={j} onEnded={() => { pipelineChanged(); reload(); }} />)}
       {!rows && <Skeleton lines={4} />}
