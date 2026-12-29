@@ -94,3 +94,16 @@ def backed_up(depot):
             sys.audit("dock")
             return answer
     backup(depot, Told(os.environ["DOCK"], os.environ["DOCK_TOKEN"]))
+
+
+def made(address: str):
+    """A new depot."""
+    from depot import About, Depot
+    Depot.new(address, About("made", "Ada Lovelace", "ada@example.org"))
+
+
+def restored(address: str):
+    """The backups of the dock DOCK names restored into a new file."""
+    from depot import restore
+    from depot_app.dock import Dock
+    restore(Dock(os.environ["DOCK"], os.environ["DOCK_TOKEN"]), address)

@@ -73,6 +73,7 @@ import functools
 import os
 import re
 import secrets
+import shutil
 import sys
 import threading
 import time
@@ -209,6 +210,28 @@ class Database:
         finally:
             con.close()
         self.mark_full_copy()
+
+    def remove(self):
+        """Remove the file and what lies beside it, none of it being there included."""
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            self.path.with_name(self.path.name + suffix).unlink(missing_ok=True)
+        if self.waiting.is_dir():
+            shutil.rmtree(self.waiting)
+
+    def rename(self, target: Path):
+        """Close the file and give it the name target, its waiting files first, so target is there only once it is
+        whole. DepotExists when target holds a file."""
+        self.close()  # the last connection writes the WAL into the file and removes it
+        theirs = target.with_name(target.name + WAITING)
+        theirs.mkdir(exist_ok=True)
+        for one in (TIMELINE, FULL_COPY_NEXT):
+            (self.waiting / one).replace(theirs / one)
+        shutil.rmtree(self.waiting)  # its change files: the full copy its first backup sends holds those changes
+        sync_folder(theirs)
+        if target.exists():
+            raise DepotExists(f"{target} already exists: a new depot is a new file")
+        self.path.rename(target)
+        sync_folder(target.parent)
 
     def mark_full_copy(self):
         """Mark the file as made whole: a new timeline, and a full copy at its next backup."""

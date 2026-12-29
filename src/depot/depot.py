@@ -539,16 +539,20 @@ class Depot:
         """An empty depot in a new file at address, with its about row
         (change 1) and the starting kinds (depot.kinds). DepotExists
         when the address holds a file; Refused when its name cannot begin an
-        id (depot.ids)."""
+        id (depot.ids). It is made under another name, so the address holds
+        a whole depot or no file, and what a cut left is made again."""
         ids.check_name(about.name)
-        if location(address).exists():
-            raise DepotExists(f"{location(address)} already exists: a new depot is a new file")
-        depot = cls(address)
-        depot.db.create()
-        with depot.db.write("new") as (con, number):
+        target = location(address)
+        if target.exists():
+            raise DepotExists(f"{target} already exists: a new depot is a new file")
+        making = cls(str(target.with_name(f".{target.name}.new")))
+        making.db.remove()
+        making.db.create()
+        with making.db.write("new") as (con, number):
             _insert(con, "kinds", kinds.starting_rows())
             _insert(con, "about_revisions", [{"revision": 1, "change": number, **vars(about), "format": FORMAT}])
-        return depot
+        making.db.rename(target)
+        return cls(address)
 
     @classmethod
     def view(cls, address: str) -> "Depot":

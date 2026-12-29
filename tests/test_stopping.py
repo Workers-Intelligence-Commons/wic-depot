@@ -12,10 +12,10 @@ import threading
 
 import pytest
 
-from depot import NewText
+from depot import Depot, NewText
 from depot_app.jobs import Jobs, _lock, _unlock, connected, work_folder
 from cutting import cut
-from operations import ME, added, answered, breathing, decided, erased, snapped, tagged
+from operations import ME, added, answered, breathing, decided, erased, made, snapped, tagged
 from running import FOREVER, PERSON, alive, children, running, until
 
 from .conftest import sizes_apart, tags_apart
@@ -199,3 +199,18 @@ def test_a_write_killed_on_its_way_leaves_the_depot_whole(make_depot, operation)
 @pytest.mark.parametrize("operation", [decided, erased, snapped, tagged, added])
 def test_a_write_killed_at_every_step_leaves_the_depot_whole(make_depot, operation):
     cuts(make_depot, "cut", operation, lambda steps: range(1, steps + 1))
+
+
+@pytest.mark.parametrize("some", [True, pytest.param(False, marks=pytest.mark.long)])
+def test_a_new_depot_killed_on_its_way_is_whole_or_can_be_made(tmp_path, some):
+    count = 1_000_000 - cut(str(tmp_path / "whole.sqlite"), made, 1_000_000, opened=False)
+    for at in [1, count // 2, *range(count - 6, count + 1)] if some else range(1, count + 1):
+        path = tmp_path / f"at{at}.sqlite"
+        assert cut(str(path), made, at, opened=False) is None
+        if not path.exists():
+            made(str(path))
+        depot = Depot.open(str(path))
+        assert depot.name() == "made" and depot.db.recording()
+        depot.add_license("CC0-1.0", "Creative Commons Zero", "The CC0 text.")
+        depot.add([NewText(text="a fox", licenses=("CC0-1.0",))], ME)
+        assert len(list(depot.db.waiting.glob("*.changeset"))) == 2  # and the first backup sends a full copy

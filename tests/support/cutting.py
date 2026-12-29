@@ -21,15 +21,16 @@ sys.addaudithook(lambda event, args: step() if event in WRITES or event == "open
                  else None)
 from depot import Depot
 from operations import {operation} as operation
-operation(Depot.open({address!r}))
+operation({opened})
 print(json.dumps(left))
 """
 
 
-def cut(address: str, operation, at: int) -> int | None:
-    """operation run over the depot in a process killed at its step number at, a statement of SQLite or a file
+def cut(address: str, operation, at: int, opened: bool = True) -> int | None:
+    """operation run over the depot, or its address unless opened, in a process killed at its step number at, a statement of SQLite or a file
     written, renamed or removed, or a call to the dock, before it and after it: how many steps were left, None when it was killed."""
-    script = CUT.format(path=[str(one) for one in sys.path], at=at, operation=operation.__name__, address=address)
+    script = CUT.format(path=[str(one) for one in sys.path], at=at, operation=operation.__name__, address=address,
+                        opened=f"Depot.open({address!r})" if opened else repr(address))
     ended = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120)
     assert ended.returncode in (0, -signal.SIGKILL), ended.stderr
     return None if ended.returncode else json.loads(ended.stdout)

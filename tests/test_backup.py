@@ -10,7 +10,7 @@ from depot.errors import BackupRefused, DepotExists, OtherFormat
 from depot.filters import Filter
 from depot.schema import KEYS
 from cutting import cut
-from operations import backed_up
+from operations import backed_up, restored
 
 READ = "SELECT id, revision, text, decisions FROM texts ORDER BY id"
 
@@ -269,3 +269,26 @@ def test_a_backup_killed_at_any_step_loses_no_change(make_depot, me, tmp_path, d
         backup(depot, dock)
         assert table_rows(restore(dock, copy).address) == table_rows(depot.address), at
         assert list(depot.db.waiting.glob("*.changeset")) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="it kills a process with a POSIX signal")
+@pytest.mark.parametrize("some", [True, pytest.param(False, marks=pytest.mark.long)])
+def test_a_restore_killed_at_any_step_leaves_a_whole_depot_or_none(make_depot, me, tmp_path, dock, some):
+    depot = make_depot()
+    [one] = depot.add([plain("one")], me)
+    backup(depot, dock)
+    depot.retag([one], ["en"], [], me)
+    backup(depot, dock)
+    count = 1_000_000 - cut(str(tmp_path / "whole.sqlite"), restored, 1_000_000, opened=False)
+    for at in [count // 3, *range(count - 3, count + 1)] if some else range(1, count + 1, 4):
+        to = tmp_path / f"to{at}.sqlite"
+        cut(str(to), restored, at, opened=False)
+        found = Depot.open(str(to)) if to.exists() else restore(dock, str(to))
+        assert table_rows(found.address) == table_rows(depot.address), at
+        found.retag([one], ["fr"], [], me)
+        again = backup(found, dock)  # on a timeline of its own, a full copy first
+        assert again["full"] is not None, at
+        assert table_rows(restore(dock, str(tmp_path / f"again{at}.sqlite")).address) == table_rows(found.address)
+        # the next restore reads the first depot's timeline: its next backup makes it the latest again
+        depot.add([plain(f"after {at}")], me)
+        backup(depot, dock)
