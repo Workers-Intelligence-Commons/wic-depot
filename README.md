@@ -154,13 +154,14 @@ docker compose start depot
 The depot is lost, or you want it back as it was. These commands put what is
 left of it in a folder of its own, make the depot again from the backups, and
 start it. `.env` holds the `DOCK` and `DOCK_TOKEN` of the backups; on a new
-machine, clone and fill `.env` first, and leave out the line that moves the files.
+machine, clone and fill `.env` first, and leave out the line that moves the
+files.
 
 ```sh
 docker compose stop depot
 docker compose run --rm -T depot sh -c 'mkdir /data/before && mv /data/depot.sqlite* /data/before/'
-docker compose run --rm -T depot depot restore /data/depot.sqlite
-docker compose up -d --wait
+docker compose run --rm -T depot depot restore /data/depot.sqlite &&
+  docker compose up -d --wait
 ```
 
 Without Docker, stop the service, then:
@@ -168,16 +169,16 @@ Without Docker, stop the service, then:
 ```sh
 mkdir before
 mv my-depot.sqlite* before/
-uv run depot restore my-depot.sqlite
-uv run depot serve
+uv run depot restore my-depot.sqlite && uv run depot serve
 ```
 
-`--at` after the file's name takes the depot back to a change number or a UTC
-time, and `--depot` names the one to restore when the dock keeps the backups
-of several. What was written after the last backup is not in the depot
-restored: it is in the folder `before`, whose depot, if it still opens, can be
-read with `DEPOT` set to its file. Remove that folder once you need nothing
-from it.
+When the dock keeps the backups of several depots, the restore says so and
+lists them: run its line again with `--depot` and the name of yours. `--at`
+after the file's name takes the depot back to a change number or a UTC time.
+
+What was written after the last backup is not in the depot restored: it is in
+the folder `before`, whose depot, if it still opens, can be read with `DEPOT`
+set to its file. Remove that folder once you need nothing from it.
 
 ### Update
 

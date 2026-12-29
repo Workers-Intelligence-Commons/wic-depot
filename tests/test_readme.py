@@ -1,5 +1,6 @@
 """The README's commands and settings, held to the program."""
 
+import itertools
 import json
 import os
 import re
@@ -31,7 +32,7 @@ def commands() -> list[list[str]]:
                            ["--rm", "depot", "depot"]):
                 for at in range(len(words) - len(before) + 1):
                     if words[at:at + len(before)] == before:
-                        found.append(words[at + len(before):])
+                        found.append(list(itertools.takewhile(lambda one: one != "&&", words[at + len(before):])))
     return found
 
 
