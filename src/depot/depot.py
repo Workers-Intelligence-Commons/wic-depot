@@ -148,9 +148,13 @@ The rules (the app's policy, depot.policy, says how decisions combine):
 
 import bisect
 import functools
+import itertools
 import json
 import math
-from collections.abc import Callable, Iterator, Sequence
+import tempfile
+import time
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -186,6 +190,13 @@ ALREADY_UNDER_REVIEW = "already under review"
 # why a decision asked to leave out the texts whose status it would not change (Depot.decide's leave_same) leaves a
 # text out, by the decision's status
 ALREADY = {ADMITTED: "already admitted", REFUSED: "already refused"}
+# how many ids of a selection are handed over at a time (Depot.selected)
+BLOCK = 10_000
+# how many times a write chooses its texts again because the depot changed since, and only while choosing them takes
+# at most QUICK seconds; the last time, it leaves out the texts changed meanwhile
+CHOICES, QUICK = 3, 5.0
+# bytes of chosen ids kept in memory before they go to a temporary file
+HELD_IDS = 16 << 20
 # how many ids a refusal of upstream rows names before it gives the count of the rest
 NAMED = 20
 SINGULAR = {"texts": "text", "erasure requests": "erasure request", "decisions": "decision"}
@@ -445,6 +456,10 @@ def _only_listed(found: Filter, latest: int) -> bool:
             and not found.unticked and (found.change is None or found.change >= latest) and PLAIN not in found.kinds)
 
 
+class _Moved(Exception):
+    """Raised inside a write whose depot changed since its texts were chosen: it rolls back, and they are chosen again."""
+
+
 class _Nothing(Exception):
     """Raised inside a write that ends with nothing to write: the write
     rolls back and the operation answers value."""
@@ -507,6 +522,8 @@ class Depot:
     address: str
     readonly: bool = False
     db: Database = field(init=False)
+    # who runs a person's SQL to choose the texts of a write: selected, or what runs it elsewhere under limits
+    selector: Callable[[Selection], tuple[int, Iterator[list[str]]]] | None = field(default=None, repr=False)
 
     def __post_init__(self):
         self.db = Database(location(self.address), self.readonly)
@@ -1542,11 +1559,8 @@ class Depot:
         if again:
             _check_declaration(declaration, reason)  # the person's own reason, before the depot's form is added
         stage = progress or _quiet
-        with self._write("decide") as (con, number):
-            stage("selecting the texts")
-            changed = {}
-            if not self._choose(con, texts, left=changed):
-                raise NotFound(_none_left(texts, changed))
+        changed = {}
+        with self._write_over("decide", texts, stage, changed) as (con, number, _):
             stage("checking the texts")
             left = {**changed, **self._leave_blocked(con, status, leave_blocked)}
             if again:
@@ -1595,21 +1609,14 @@ class Depot:
         numeric order of the first text of each old list, how many texts
         were left out); nothing is
         written when every text is left out. progress as for decide; left,
-        when given, receives CHANGED_SINCE as _choose says. NotFound when
+        when given, receives CHANGED_SINCE as _write_over says. NotFound when
         nothing is selected or a given id is no text; Refused
         when new is empty or names a license the depot does not hold."""
         new = list(dict.fromkeys(new))
         if not new:
             raise Refused("a text names at least one license")
         stage = progress or _quiet
-        with self._write("relicense") as (con, number):
-            stage("selecting the texts")
-            changed = {}
-            chosen = self._choose(con, texts, left=changed)
-            if left is not None:
-                left.update(changed)
-            if not chosen:
-                raise NotFound(_none_left(texts, changed))
+        with self._write_over("relicense", texts, stage, left) as (con, number, _):
             stage("checking the texts")
             self._leave_blocked(con, UNDER_REVIEW, False)
             held_licenses = {one for (one,) in con.execute("SELECT id FROM licenses")}
@@ -1946,7 +1953,7 @@ class Depot:
         left out. (the decision's id, None when no text changes and nothing
         is written; how many texts changed; how many were left out).
         progress as for decide; left, when given, receives CHANGED_SINCE as
-        _choose says. NotFound when nothing is selected or a given id is no
+        _write_over says. NotFound when nothing is selected or a given id is no
         text; BelongsToUpstream when a text is the upstream's; Refused for
         an empty name or a value that is not a finite number."""
         name = name.strip()
@@ -1956,15 +1963,8 @@ class Depot:
                                   or not math.isfinite(value)):
             raise Refused(f"a score's value is a finite number, not {value!r}")
         stage = progress or _quiet
-        with self._write("scores") as (con, number):
+        with self._write_over("scores", texts, stage, left) as (con, number, _):
             try:
-                stage("selecting the texts")
-                changed = {}
-                chosen = self._choose(con, texts, left=changed)
-                if left is not None:
-                    left.update(changed)
-                if not chosen:
-                    raise NotFound(_none_left(texts, changed))
                 stage("checking the texts")
                 con.execute("CREATE TEMP TABLE changes (id TEXT NOT NULL, scores TEXT NOT NULL, remove TEXT NOT NULL)")
                 if value is None:
@@ -2009,20 +2009,13 @@ class Depot:
         nothing. (the decision's id, None when no text changes and nothing
         is written; how many texts changed; how many were left out). What it
         writes is what retag_estimate says. progress as for decide; left,
-        when given, receives CHANGED_SINCE as _choose says. NotFound when
+        when given, receives CHANGED_SINCE as _write_over says. NotFound when
         nothing is selected or a given id is no text; BelongsToUpstream when
         a text selected is the upstream's; Refused for no tag at all, an
         empty tag, or a tag both added and removed."""
         add, remove = _tag_change(add, remove)
         stage = progress or _quiet
-        with self._write("retag") as (con, number):
-            stage("selecting the texts")
-            changed = {}
-            chosen = self._choose(con, texts, left=changed)
-            if left is not None:
-                left.update(changed)
-            if not chosen:
-                raise NotFound(_none_left(texts, changed))
+        with self._write_over("retag", texts, stage, left) as (con, number, chosen):
             stage("checking the texts")
             self._leave_blocked(con, UNDER_REVIEW, False)  # a text the upstream owns refuses the whole change
             values = {"add": _json(add), "remove": _json(remove)}
@@ -2566,42 +2559,101 @@ class Depot:
         allowed = [one for (one,) in self.db.reader().execute("SELECT id FROM licenses") if licenses.allowed(one)]
         return f"NOT EXISTS (SELECT 1 FROM json_each({column}) j WHERE j.value IN {listed_ids(allowed)})"
 
-    def _choose(self, con, texts: Selection, table: str = "chosen", left: dict | None = None) -> int:
-        """Fill the temporary table (one column, id, its key) with the ids
-        of the texts a selection names, each once: those an SQL condition
-        over the texts view matches now (a person's SQL, which only reads,
-        Database.select_into), those a filter matches now less those
-        changed since its change number (filters.changed_since; how many
-        added to left under CHANGED_SINCE when left is given), or exactly
-        the ids given. How many. NotFound when a given id, or an id a
-        filter names, is no text;
-        BadQuery for a condition that is not one."""
-        con.execute(f"CREATE TEMP TABLE IF NOT EXISTS {table} (id TEXT PRIMARY KEY)")
-        con.execute(f"DELETE FROM temp.{table}")
-        if isinstance(texts, Filter):
+    def selected(self, texts: str | Filter) -> tuple[int, Iterator[list[str]]]:
+        """(the depot's change number before the choice, the ids of the
+        texts a condition or a filter matches, BLOCK at a time), read on
+        the connection of a person's SQL, which only reads. A filter's
+        change number leaves out nothing here. NotFound when an id a
+        filter names is no text; BadQuery for a condition that is not one."""
+        at = self.change()
+        if isinstance(texts, str):
+            query = f"SELECT id FROM texts WHERE ({texts})"
+        else:
             if texts.ids:
                 self._condition(list(texts.ids))  # NotFound for a named id that is no text
             plan = self._plan(replace(texts, change=None))
             if plan.listing.scans:  # every text, or one status: read as stored, never copied into a listing first
-                self.db.select_into(con, table, f"SELECT id FROM texts WHERE {plan.where}")
+                query = f"SELECT id FROM texts WHERE {plan.where}"
             else:
-                self.db.select_into(con, table, f"WITH w AS MATERIALIZED ({plan.listing.rows}) SELECT texts.id FROM w "
-                                                f"CROSS JOIN texts ON texts.id = {ids.key_id_sql('w.key')} "
-                                                f"WHERE {plan.candidates}")
-            if texts.change is not None:
-                con.execute(f"DELETE FROM temp.{table} WHERE EXISTS (SELECT 1 FROM texts_revisions texts "
-                            f"WHERE texts.latest AND texts.id = temp.{table}.id AND {changed_since(texts.change)})")
-                if left is not None and con.changes():
-                    left[CHANGED_SINCE] = left.get(CHANGED_SINCE, 0) + con.changes()
-        elif isinstance(texts, str):
-            self.db.select_into(con, table, f"SELECT id FROM texts WHERE ({texts})")
-        else:
-            con.execute(f"INSERT OR IGNORE INTO temp.{table} (id) SELECT value FROM json_each(?)",
-                        (_json(list(texts)),))
-            missing = con.execute(f"SELECT count(*), min(c.id) FROM temp.{table} c WHERE NOT EXISTS "
-                                  "(SELECT 1 FROM texts_revisions t WHERE t.latest AND t.id = c.id)").fetchall()[0]
-            if missing[0]:
-                raise NotFound(f"{missing[0]} of the texts named are no text of the depot (the first: {missing[1]})")
+                query = (f"WITH w AS MATERIALIZED ({plan.listing.rows}) SELECT texts.id FROM w "
+                         f"CROSS JOIN texts ON texts.id = {ids.key_id_sql('w.key')} WHERE {plan.candidates}")
+        found = self.db.person_query(query)
+        first = next(found, None)  # a condition that is not one is refused here
+        ids_found = (one[0] for one in found if isinstance(one[0], str))
+        every = ids_found if first is None else itertools.chain([first[0]], ids_found)
+        return at, iter(lambda: list(itertools.islice(every, BLOCK)), [])
+
+    @contextmanager
+    def _write_over(self, kind: str, texts: Selection, stage: Callable[[str], None], left: dict | None = None
+                    ) -> Iterator[tuple[apsw.Connection, int, int]]:
+        """One change of that kind over the texts a selection names: (the
+        writer connection, the change number, how many texts), with their
+        ids in temp.chosen, each once. A condition and a filter are matched
+        before the write begins, by selector, never while it holds the
+        write lock. When the depot changed between the two, they are
+        matched again, at most CHOICES times and only while matching takes
+        at most QUICK seconds; then the texts changed since they were
+        matched are left out, as those changed since a filter's change
+        number are. How many were left out is added to left under
+        CHANGED_SINCE. stage is called with the name of the stage. NotFound
+        when no text is named, or a given id is no text; BadQuery for a
+        condition that is not one."""
+        given = not isinstance(texts, (str, Filter))
+        left = {} if left is None else left
+        for again in reversed(range(CHOICES)):
+            stage("selecting the texts")
+            began, at = time.monotonic(), None
+            with tempfile.SpooledTemporaryFile(HELD_IDS, "w+", encoding="utf-8", newline="\n") as chosen:
+                if not given:
+                    at, blocks = (self.selector or self.selected)(texts)
+                    for block in blocks:
+                        chosen.write(_json(block) + "\n")
+                chosen.seek(0)
+                again = again and time.monotonic() - began <= QUICK
+                with self.db.alone() as con:
+                    if not given:
+                        _fill(con, "chosen", chosen)
+                    try:
+                        with self._write(kind) as (con, number):
+                            if given:
+                                count = self._choose(con, texts)
+                            else:
+                                if at != number - 1 and again:
+                                    raise _Moved
+                                count = self._still_chosen(con, texts, at, at != number - 1, left)
+                            if not count:
+                                raise NotFound(_none_left(texts, left))
+                            yield con, number, count
+                    except _Moved:
+                        continue
+            return
+
+    def _still_chosen(self, con, texts: str | Filter, at: int, moved: bool, left: dict) -> int:
+        """Leave out of temp.chosen what is no text of the depot now, the
+        texts changed since a filter's change number and, when the depot
+        moved since the change number at, those anything changed or an
+        erasure cut since: how many are left."""
+        con.execute("DELETE FROM temp.chosen WHERE NOT EXISTS (SELECT 1 FROM texts_revisions t WHERE t.latest "
+                    "AND t.id = temp.chosen.id)")
+        since = [changed_since(texts.change)] if isinstance(texts, Filter) and texts.change is not None else []
+        if moved:
+            since += [changed_since(at),
+                      f"EXISTS (SELECT 1 FROM parts p WHERE p.id = texts.id AND p.change > {int(at)})"]
+        if since:
+            con.execute("DELETE FROM temp.chosen WHERE EXISTS (SELECT 1 FROM texts_revisions texts WHERE texts.latest "
+                        f"AND texts.id = temp.chosen.id AND ({' OR '.join(since)}))")
+            if con.changes():
+                left[CHANGED_SINCE] = left.get(CHANGED_SINCE, 0) + con.changes()
+        return con.execute("SELECT count(*) FROM temp.chosen").fetchall()[0][0]
+
+    def _choose(self, con, texts: Sequence[str], table: str = "chosen") -> int:
+        """Fill the temporary table (one column, id, its key) with exactly
+        the ids given, each once. How many. NotFound when one is no text."""
+        _fill(con, table, [_json(list(texts))])
+        missing = con.execute(f"SELECT count(*), min(c.id) FROM temp.{table} c WHERE NOT EXISTS "
+                              "(SELECT 1 FROM texts_revisions t WHERE t.latest AND t.id = c.id)").fetchall()[0]
+        if missing[0]:
+            raise NotFound(f"{missing[0]} of the texts named are no text of the depot (the first: {missing[1]})")
         return con.execute(f"SELECT count(*) FROM temp.{table}").fetchall()[0][0]
 
     def _leave_blocked(self, con, status: str, leave: bool) -> dict[str, int]:
@@ -2765,6 +2817,14 @@ def format_of(address: str) -> int:
         raise NotADepot(f"{path} is not a depot: {error or 'its about table holds no row'}") from None
     finally:
         con.close()
+
+
+def _fill(con, table: str, blocks: Iterable[str]):
+    """The temporary table (one column, id, its key) emptied, then filled with the ids of each block, a JSON list."""
+    con.execute(f"CREATE TEMP TABLE IF NOT EXISTS {table} (id TEXT PRIMARY KEY)")
+    con.execute(f"DELETE FROM temp.{table}")
+    for block in blocks:
+        con.execute(f"INSERT OR IGNORE INTO temp.{table} (id) SELECT value FROM json_each(?)", (block,))
 
 
 def _none_left(texts: Selection, left: dict) -> str:

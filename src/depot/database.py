@@ -21,7 +21,10 @@ read-only and whose authorizer lets a statement only read (READS): a
 statement that writes, attaches another database, runs a pragma (but
 reading data_version, READ_PRAGMAS) or loads an extension is refused, and a query is one statement (one_statement). Its
 time is bounded when `deadline` is set (a time.monotonic() value): past it,
-the statement is interrupted.
+the statement is interrupted. It never runs inside a write: a write takes
+the texts it chose before (depot.depot, Depot.selected). A statement of a
+depot opened to read is interrupted when the read it belongs to stops
+(depot.stopping).
 
 A write (Database.write) is one change: one transaction that begins by
 taking the write lock and its change number, the next after every change
@@ -81,7 +84,7 @@ from urllib.parse import quote
 import apsw
 import apsw.ext
 
-from . import ids
+from . import ids, stopping
 from .errors import BadQuery, DepotExists, NotADepot, TimeLimitReached
 from .parts import unpack
 from .schema import SQL_STRING, VIEWS, ddl
@@ -125,7 +128,7 @@ def cache_kib(total: int | None) -> int:
 # it into the file, so it does not keep the size of the largest write, and its page cache (cache_kib)
 WRITER = ("synchronous = FULL", "secure_delete = ON", "temp_store = FILE", f"journal_size_limit = {JOURNAL_LIMIT}",
           f"cache_size = -{cache_kib(machine_memory())}")
-STEPS = 10_000  # SQLite steps between two checks of a person's statement's time limit
+STEPS = 10_000  # SQLite steps between two looks at whether a statement stops
 # what a person's statement may do: read rows, call functions, recurse in a common table expression
 READS = {apsw.SQLITE_SELECT, apsw.SQLITE_READ, apsw.SQLITE_FUNCTION, apsw.SQLITE_RECURSIVE}
 REFUSED_FUNCTIONS = {"load_extension"}
@@ -290,6 +293,8 @@ class Database:
         if person:
             con.authorizer = _authorize
             con.set_progress_handler(self._past_deadline, STEPS)
+        elif self.readonly:
+            con.set_progress_handler(stopping.due, STEPS)
         return con
 
     def _past_deadline(self) -> bool:
@@ -307,9 +312,12 @@ class Database:
         return self._local.reader
 
     def person(self) -> apsw.Connection:
-        """The connection this thread runs a person's SQL on."""
+        """The connection this thread runs a person's SQL on. In a depot
+        opened to read, what a statement sets aside stays in memory, which
+        the process can cap, and never fills the disk."""
         if getattr(self._local, "person", None) is None:
-            self._local.person = self.connect(person=True)
+            kept = ("temp_store = MEMORY",) if self.readonly else ()
+            self._local.person = self.connect(person=True, pragmas=kept)
         return self._local.person
 
     def query(self, sql: str, params=None) -> list[dict]:
@@ -336,28 +344,13 @@ class Database:
         names = person_columns(self.person(), sql)
         return [dict(zip(names, one)) for one in self.person_query(sql, params)]
 
-    def select_into(self, con: apsw.Connection, table: str, query: str):
-        """Add the ids a query that holds a person's SQL gives to the
-        temporary table (one column, id) on the writer connection con, inside
-        a write: the query must be one statement that only reads (checked on
-        person()), and it runs under an authorizer that lets it read and add
-        rows to that table only. BadQuery otherwise, or when SQLite refuses
-        it."""
-        one_statement(self.person(), query)
-
-        def authorize(action, first, second, database, trigger):
-            if action == apsw.SQLITE_INSERT and first == table and database == "temp":
-                return apsw.SQLITE_OK
-            return _authorize(action, first, second, database, trigger)
-        previous = con.authorizer
-        con.authorizer = authorize
-        try:
-            con.execute(f"INSERT INTO temp.{table} (id) {query}")
-        except (apsw.SQLError, apsw.AuthError, apsw.ConstraintError, apsw.RangeError, apsw.MismatchError,
-                apsw.TooBigError, apsw.ReadOnlyError) as error:
-            raise BadQuery(f"{type(error).__name__}: {error}") from None
-        finally:
-            con.authorizer = previous
+    @contextlib.contextmanager
+    def alone(self) -> Iterator[apsw.Connection]:
+        """The writer connection, kept from the other threads of this
+        process, with no lock on the file: to fill its temporary tables
+        before a write."""
+        with self._lock:
+            yield self._write_connection()
 
     # Writing
 
