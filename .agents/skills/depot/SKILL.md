@@ -84,6 +84,27 @@ would make wait.
 without repeating it. A change to the module changes that document in the
 same commit.
 
+## Anyone may send anything
+
+Whoever reaches a depot has no account, so a request is held to be hostile:
+
+- A person's SQL, or the words of their search, runs only in a reader
+  process (`depot_app.readers`), under a limit of time and memory. It never
+  runs in the web app's process, nor inside a write: a write takes the texts
+  chosen before it began (`Depot.selected`).
+- Whatever grows with a request has a limit (`depot_app.limits`), far above
+  what an honest caller sends. `openapi.yaml` says it where a caller meets
+  it, and going past it is a problem with a code of its own.
+- A loop of a read that may last calls `stopping.check()`, so that it ends
+  with its deadline or its caller.
+- A process the service starts calls `processes.bound()` first, so that it
+  ends with the service, however the service ended.
+
+To test a new route, picture the longest, largest and slowest request it can
+get, sent by a hundred callers who then leave. `GET /v1/health` still
+answers, others still write, and nothing works any more a few seconds later.
+Write that test in `tests/test_limits.py`.
+
 ## The depot stands alone
 
 The depot imports no code of WPT, of the dock or of the freight, tests

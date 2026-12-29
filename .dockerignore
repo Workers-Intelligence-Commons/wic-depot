@@ -1,0 +1,17 @@
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!package.json
+!bun.lock
+!src
+!ui
+!vendor
+!docker/start.sh
+**/.env
+**/.git
+**/node_modules
+**/dist
+**/__pycache__
+src/depot_app/web/interface

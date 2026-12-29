@@ -14,7 +14,23 @@ have the right to submit the change under the project's license.
 ## Checks
 
 ```sh
-uv run pytest
+bun install
+uv run pytest -n 4
 ```
 
-CI runs the same tests on every push and pull request.
+This run leaves out three kinds of tests, each under its marker:
+
+```sh
+uv run pytest -n 4 -m long     # each step of each write cut one by one
+uv run pytest -m docker        # the images and the Compose files, with a Docker that runs
+uv run --group browser playwright install --only-shell chromium
+uv run --group browser pytest -m browser     # the pages in a headless Chromium
+```
+
+CI runs them all on every push and pull request, and
+`scripts/generate_dock_client.py --check`, which fails when the dock's client
+is not what the copy of its description gives.
+
+The version is written once, in `pyproject.toml`; `openapi.yaml` repeats it,
+and a test holds it to that. A change to the routes that a caller of the
+present description would not survive raises the second number, below 1.0.

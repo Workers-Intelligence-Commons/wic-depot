@@ -3,5 +3,6 @@ __pycache__/
 .venv/
 dist/
 .env
+!.env.example
 node_modules/
 src/depot_app/web/interface/

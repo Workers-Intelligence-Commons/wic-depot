@@ -1,0 +1,58 @@
+# A depot of your own on this machine: docker compose up -d
+# With HTTPS, for other machines: docker compose --profile https up -d
+# Every value comes from .env, which .env.example describes. The public depot's site has its own files, in deploy/.
+name: wic-depot
+
+services:
+  depot:
+    build: .
+    init: true
+    restart: unless-stopped
+    user: "${DEPOT_USER:-1000:1000}"
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 45s
+    ports: ["127.0.0.1:${DEPOT_PORT:-8000}:8000"]
+    volumes: ["${DEPOT_DATA:-data}:/data"]
+    environment:
+      DEPOT_NAME: ${DEPOT_NAME:?in .env, name the depot}
+      DEPOT_MAINTAINER: ${DEPOT_MAINTAINER:?in .env, say who maintains the depot}
+      DEPOT_TAKEDOWN_CONTACT: ${DEPOT_TAKEDOWN_CONTACT:?in .env, say where to ask for a takedown}
+      DEPOT_URL: ${DEPOT_URL:-}
+      DEPOT_HOSTS: depot,${DOMAIN:-},${DEPOT_HOSTS:-}
+      DOCK: ${DOCK:-}
+      DOCK_TOKEN: ${DOCK_TOKEN:-}
+      DEPOT_REQUEST_SECONDS: ${DEPOT_REQUEST_SECONDS:-}
+      DEPOT_REQUEST_BYTES: ${DEPOT_REQUEST_BYTES:-}
+      DEPOT_WORKER_BYTES: ${DEPOT_WORKER_BYTES:-}
+      DEPOT_LISTING_BYTES: ${DEPOT_LISTING_BYTES:-}
+      DEPOT_BODY_BYTES: ${DEPOT_BODY_BYTES:-}
+      DEPOT_CHOICE_SECONDS: ${DEPOT_CHOICE_SECONDS:-}
+      DEPOT_CONNECTIONS: ${DEPOT_CONNECTIONS:-}
+    logging: {driver: json-file, options: {max-size: 10m, max-file: "5"}}
+
+  caddy:
+    image: caddy:2.10@sha256:c3d7ee5d2b11f9dc54f947f68a734c84e9c9666c92c88a7f30b9cba5da182adb
+    profiles: [https]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    depends_on: {depot: {condition: service_healthy}}
+    ports: ["${HTTP_PORT:-80}:80", "${HTTPS_PORT:-443}:443", "${HTTPS_PORT:-443}:443/udp"]
+    volumes: ["./docker/Caddyfile:/etc/caddy/Caddyfile:ro", "caddy-data:/data", "caddy-config:/config"]
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    logging: {driver: json-file, options: {max-size: 10m, max-file: "5"}}
+
+volumes:
+  data:
+  caddy-data:
+  caddy-config:
+
+networks:
+  # a program run by another compose file on this machine joins it and asks http://depot:8000
+  default:
+    name: ${DEPOT_NETWORK:-wic-depot}

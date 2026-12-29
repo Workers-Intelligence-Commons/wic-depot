@@ -24,10 +24,8 @@ depot through every route, with no login; the limits below only slow each addres
   Compose passes it name the dock that keeps the backups, the Translate
   button's models, with a key that reads and writes it; without `DOCK`, the
   Translate button has no model. It applies no erasure to what the dock
-  holds, with or without `DOCK`: the freight finds the deliveries an
-  erasure reached. It reads no code repository, and builds no corpus and
-  trains no vocabulary: the code the freight runs does
-  ([wic-freight's docs/freight.md](https://github.com/Workers-Intelligence-Commons/wic-freight/blob/main/docs/freight.md)).
+  holds, with or without `DOCK`. It reads no code repository, and builds no
+  corpus and trains no vocabulary.
 - **nginx**: the reverse proxy, with the limits below. It takes the
   visitor's address from the `CF-Connecting-IP` header of a request that
   comes from one of Cloudflare's address ranges. It answers only for
@@ -70,11 +68,24 @@ counting leaves at least half of the second limit to the other requests.
 An address holds at most 20 connections at a time. A request body holds
 at most 100 MB, and the app has 100 seconds to answer.
 
+The app has limits of its own, whoever asks, which `openapi.yaml` says for
+the routes under `/v1/`: an answer that does not begin within 90 seconds is
+refused, and its work stops when its caller leaves. A person's SQL runs in a
+process of its own, with 2 GiB of memory: 60 seconds for a read, 10 minutes
+for the choice of the texts of a write, which holds back no other write.
+
+The app answers only a request sent to 127.0.0.1, as nginx sends every one,
+and reads a body only as `application/json`. A page of another site can
+therefore not write to the depot through a visitor's browser. A program
+contributes without an account, with that content type.
+
 ## Jobs and downloads
 
 The web app runs its long work as jobs, each in a process of its own, in
-three lanes that each run one job at a time. The write lane runs the writes
+four lanes that each run one job at a time. The write lane runs the writes
 over many texts (a decision, a license change, a score, a change of tags);
+the condition lane runs the same writes when an SQL condition or a search
+chooses the texts, so that a condition that lasts holds back no other write;
 the heavy lane makes the snapshots, one at a time; the read lane
 orders a snapshot by the length of its texts, once for good, the first
 time its strip or its size map opens (`POST /api/snapshots/{id}/strip`
@@ -82,7 +93,7 @@ queues it and answers its state), and keeps that order in
 `wpt-depot.sqlite.work/sizes/`, about 14 bytes a text of the snapshot. A
 snapshot holds the depot's write lock for one short transaction at most,
 so a decision over many texts never waits behind it, and a small write runs
-in the request while no write job is open. The queue lives in
+in the request while no job of the write lane is open. The queue lives in
 `wpt-depot.sqlite.jobs`, which nothing backs up, so a job survives a
 restart of the app: a queued job stays queued, and a job the restart cut
 short runs again, a snapshot read again from the start, so it reads the
@@ -123,9 +134,8 @@ gives its texts a page at a time, each at its revision then.
 
 The depot lives apart from any code repository, and may serve models of
 other code. An order names a snapshot by its name, change and digest, which
-its page shows; the code the freight runs reads the snapshot through the
-depot's api module and makes the vocabulary and the corpus
-([wic-freight's docs/freight.md](https://github.com/Workers-Intelligence-Commons/wic-freight/blob/main/docs/freight.md)).
+its page shows; the program that trains reads the snapshot over `/v1/` and
+makes the vocabulary and the corpus.
 
 ## Cloudflare's address ranges
 
@@ -191,7 +201,8 @@ Let's Encrypt's challenges must reach port 80 over plain HTTP.
      backup --off` marks the depot that nothing backs up.
 
 To update, `git pull --recurse-submodules`, then `docker compose up -d
---build` from `deploy/`. A change to the script or its systemd
+--build` from `deploy/`. The app stops cleanly: a job it cuts runs again when
+it starts. A change to the script or its systemd
 files needs step 4 again. A new depot format needs the upgrade first, the
 app stopped, since the app refuses a depot of another format. One run
 brings the depot up through every format between, from format 13 at the

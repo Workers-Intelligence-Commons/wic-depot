@@ -61,6 +61,19 @@ table checked again.
 | nginx (Docker's official image, Debian trixie) | 1.30.6 | BSD-2-Clause for nginx; each Debian package its own license | the reverse proxy |
 | certbot/certbot (Certbot's official image, Alpine Linux) | 5.10.0 | Apache-2.0 for Certbot; each Alpine package its own license | gets and renews the Let's Encrypt certificate |
 
+### The images of a depot of one's own (`compose.yaml`)
+
+The `Dockerfile` of the root takes the python and oven/bun images above, and
+these. Whoever runs it builds it, and nobody distributes it.
+
+| Part | Version | License | Role |
+| --- | --- | --- | --- |
+| ghcr.io/astral-sh/uv (uv's official image, on Debian trixie slim with Python) | python3.14-trixie-slim | MIT OR Apache-2.0 for uv; PSF-2.0 for Python; each Debian package its own license | installs the libraries, in the stage that builds |
+| caddy (Docker's official image, Alpine Linux) | 2.10 | Apache-2.0 for Caddy; each Alpine package its own license | HTTPS in front of the depot, with the profile `https`; it runs unmodified |
+
+The browser tests run the headless Chromium that Playwright downloads
+(BSD-3-Clause, with the licenses of what it includes). Nothing ships it.
+
 ### The web interface (`bun.lock`)
 
 Bun installs these when `depot web` builds its interface. The root
@@ -88,7 +101,7 @@ brand book are under AGPL-3.0-or-later. Its fonts, in
 `packages/tokens/fonts`, are under OFL-1.1, each with its license file
 alongside. The WPT, WIC and hub monograms, in `packages/tokens/logos`, and
 their drawings in the Mark component and in every build that contains it,
-are not licensed: all rights reserved. The interface draws the WPT monogram
+are not licensed: all rights reserved. The interface draws the WIC monogram
 through Mark, so its built files hold that drawing.
 
 | Package | Version | License | Note |

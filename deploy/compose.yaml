@@ -47,6 +47,12 @@ services:
     volumes:
       - ${DEPOT_FOLDER:?set DEPOT_FOLDER, the host folder that holds wpt-depot.sqlite (docs/web.md)}:/depot
     restart: unless-stopped
+    stop_grace_period: 45s
+    healthcheck:
+      test: ["CMD", "python", "-c", "from http.client import HTTPConnection as C; c = C('127.0.0.1', 8780, timeout=10); c.request('GET', '/v1/health'); raise SystemExit(c.getresponse().status != 204)"]
+      interval: 30s
+      timeout: 12s
+      start_period: 120s
 
   nginx:
     build: nginx
