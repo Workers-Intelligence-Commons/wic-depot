@@ -48,6 +48,9 @@ class ServiceConfig:
     request_seconds: float = 90.0
     max_concurrent_requests: int = 256
     s3_auto_create_bucket: bool = True
+    embedded_worker: bool = False
+    worker_poll_seconds: float = 0.5
+    worker_maintenance_seconds: float = 5.0
     auto_migrate: bool = False
     compact_min_bytes: int = 64 << 20
 
@@ -130,6 +133,9 @@ class ServiceConfig:
             request_seconds=float(src.get("DEPOT_REQUEST_SECONDS") or "90"),
             max_concurrent_requests=int(src.get("DEPOT_CONNECTIONS") or "256"),
             s3_auto_create_bucket=_parse_bool(src.get("DEPOT_S3_AUTO_CREATE_BUCKET"), True),
+            embedded_worker=_parse_bool(src.get("DEPOT_EMBEDDED_WORKER"), False),
+            worker_poll_seconds=float(src.get("DEPOT_WORKER_POLL_SECONDS") or "0.5"),
+            worker_maintenance_seconds=float(src.get("DEPOT_WORKER_MAINTENANCE_SECONDS") or "5.0"),
             auto_migrate=_parse_bool(src.get("DEPOT_AUTO_MIGRATE"), False),
             compact_min_bytes=int(src.get("DEPOT_COMPACT_MIN_BYTES") or str(64 << 20)),
         )

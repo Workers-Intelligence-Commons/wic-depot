@@ -11,6 +11,7 @@ from psycopg_pool import ConnectionPool
 
 DEFAULT_MIGRATIONS_DIR = Path(__file__).resolve().parents[3] / "migrations"
 ADVISORY_LOCK_KEY = 0x5749435F444550  # "WIC_DEP"
+MAINTENANCE_LOCK_KEY = 0x5749435F4D4149  # "WIC_MAI"
 
 
 class PgError(Exception):
@@ -134,3 +135,14 @@ def apply_migrations(conn: psycopg.Connection, migrations_dir: Path | None = Non
 def ping(conn: psycopg.Connection) -> None:
     """Execute a lightweight connectivity check."""
     conn.execute("SELECT 1")
+
+
+def try_advisory_lock(conn: psycopg.Connection, key: int) -> bool:
+    """Try acquiring a non-blocking session-level PostgreSQL advisory lock."""
+    row = conn.execute("SELECT pg_try_advisory_lock(%s)", (key,), prepare=False).fetchone()
+    return bool(row and row[0])
+
+
+def advisory_unlock(conn: psycopg.Connection, key: int) -> None:
+    """Release a session-level PostgreSQL advisory lock held on conn."""
+    conn.execute("SELECT pg_advisory_unlock(%s)", (key,), prepare=False)

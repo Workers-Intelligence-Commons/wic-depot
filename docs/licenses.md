@@ -65,9 +65,9 @@ AGPL-3.0-or-later.
 | tzdata | 2026.6 | Apache-2.0 |
 | urllib3 | 2.8.1 | MIT |
 
-### Container images (`Dockerfile` and local-dev `compose.yaml`)
+### Container images (`Dockerfile` and local-dev `compose.dev.yaml`)
 
-The root `Dockerfile` and local development `compose.yaml` use public images
+The root `Dockerfile` and local development `compose.dev.yaml` use public images
 pinned by version or digest. Users build the app image locally and do not
 distribute it.
 

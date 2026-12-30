@@ -1,6 +1,6 @@
 # Local development Compose stack for wic-depot v2:
-# PostgreSQL 17 + RustFS (S3) + stateless web service (Granian) + background worker.
-# Run directly with: docker compose up -d --build
+# PostgreSQL 17 + RustFS (S3) + single depot container with embedded worker thread.
+# Run directly with: docker compose -f compose.dev.yaml up -d --build
 # Production deployment configuration lives outside this repository.
 name: wic-depot-dev
 
@@ -51,7 +51,7 @@ services:
       postgres: {condition: service_healthy}
       rustfs: {condition: service_healthy}
     ports: ["127.0.0.1:${DEPOT_PORT:-8000}:8000"]
-    environment: &depot-env
+    environment:
       DEPOT_NAME: ${DEPOT_NAME:-dev-depot}
       DEPOT_MAINTAINER: ${DEPOT_MAINTAINER:-Local Developer}
       DEPOT_TAKEDOWN_CONTACT: ${DEPOT_TAKEDOWN_CONTACT:-dev@localhost}
@@ -66,6 +66,7 @@ services:
       DEPOT_S3_REGION: ${DEPOT_S3_REGION:-us-east-1}
       DEPOT_S3_PREFIX: ${DEPOT_S3_PREFIX:-}
       DEPOT_S3_AUTO_CREATE_BUCKET: ${DEPOT_S3_AUTO_CREATE_BUCKET:-true}
+      DEPOT_EMBEDDED_WORKER: ${DEPOT_EMBEDDED_WORKER:-true}
       DEPOT_COOKIE_SECURE: ${DEPOT_COOKIE_SECURE:-false}
       DEPOT_OIDC_ISSUER: ${DEPOT_OIDC_ISSUER:-}
       DEPOT_OIDC_CLIENT_ID: ${DEPOT_OIDC_CLIENT_ID:-}
@@ -81,24 +82,6 @@ services:
       DEPOT_REQUEST_SECONDS: ${DEPOT_REQUEST_SECONDS:-90}
       DEPOT_REQUEST_BYTES: ${DEPOT_REQUEST_BYTES:-16777216}
       DEPOT_CONNECTIONS: ${DEPOT_CONNECTIONS:-256}
-    logging: {driver: json-file, options: {max-size: 10m, max-file: "5"}}
-
-  depot-worker:
-    build: .
-    init: true
-    restart: unless-stopped
-    user: "${DEPOT_USER:-1000:1000}"
-    read_only: true
-    tmpfs: ["/tmp"]
-    volumes: ["segments-data:/data"]
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    depends_on:
-      postgres: {condition: service_healthy}
-      rustfs: {condition: service_healthy}
-      depot: {condition: service_healthy}
-    environment: *depot-env
-    command: ["depot", "worker"]
     logging: {driver: json-file, options: {max-size: 10m, max-file: "5"}}
 
 volumes:

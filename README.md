@@ -17,15 +17,15 @@ depot decision contact <decision_id>
 
 ## Local development with Docker Compose
 
-Clone the repository with submodules and start the local development stack (PostgreSQL 17, RustFS, `depot` on `http://127.0.0.1:8000`, and `depot-worker`):
+Clone the repository with submodules and start the local development stack (PostgreSQL 17, RustFS, and a single `depot` container on `http://127.0.0.1:8000` with `DEPOT_EMBEDDED_WORKER=true`):
 
 ```sh
 git clone --recurse-submodules https://github.com/Workers-Intelligence-Commons/wic-depot
 cd wic-depot
-docker compose up -d --build --wait
+docker compose -f compose.dev.yaml up -d --build --wait
 ```
 
-All settings already have local-development defaults in `compose.yaml`. Copy `.env.example` to `.env` only when overriding them (for example to configure OIDC or SMTP). Production deployment configuration lives outside this repository. The container image excludes `apsw`, SQLite code, and the one-shot v1-to-v2 transfer script.
+All settings already have local-development defaults in `compose.dev.yaml`. Copy `.env.example` to `.env` only when overriding them (for example to configure OIDC or SMTP). Production deployment configuration lives outside this repository. The container image excludes `apsw`, SQLite code, and the one-shot v1-to-v2 transfer script.
 
 ## Running without Docker
 
@@ -84,6 +84,7 @@ The web interface uses `/api/` for session login, structured search, content wri
 | `DEPOT_COOKIE_SECURE` | Sets `Secure` on session cookies (default `true`). Set it to `false` only for local plain HTTP. |
 | `DEPOT_URL`, `DEPOT_HOSTS` | Public URL and allowed `Host` header names |
 | `DEPOT_REQUEST_BYTES`, `DEPOT_MAX_JSON_VALUES`, `DEPOT_REQUEST_SECONDS` | Request body size, JSON value count, and timeout limits enforced on incoming HTTP requests |
+| `DEPOT_EMBEDDED_WORKER` | Run the background job and maintenance loop inside `depot serve` as a daemon thread (default `false`; `true` in `compose.dev.yaml`). When `false`, run `depot worker` separately. |
 | `DEPOT_MIGRATIONS_DIR` | Override location of numbered `.sql` migration files |
 
 ## Backups

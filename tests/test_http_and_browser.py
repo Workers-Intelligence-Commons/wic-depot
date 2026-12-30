@@ -531,3 +531,66 @@ def test_playwright_ui_login_search_and_partial_job(pg_dsn, pg_pool, tmp_path):
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_embedded_worker_runs_jobs_and_maintenance_inside_web_process(pg_dsn, pg_pool, segment_store):
+    """With DEPOT_EMBEDDED_WORKER=true, depot serve runs queued jobs and maintenance in a daemon thread."""
+    from fastapi.testclient import TestClient
+
+    from depot.ports import VerifiedIdentity
+    from depot.services.snapshot_freeze import read_frozen_manifest
+
+    sent_codes: list[tuple[str, str]] = []
+    secret = b"emb-worker-test-secret-32-bytes!"
+    otp = EmailOtpAuthProvider(secret, sink=lambda addr, code: sent_codes.append((addr, code)))
+    cfg = ServiceConfig(
+        postgres_dsn=pg_dsn,
+        identity_secret=secret,
+        cookie_secure=False,
+        public_url="http://127.0.0.1:8000",
+        allowed_hosts=frozenset({"localhost", "127.0.0.1", "testserver"}),
+        embedded_worker=True,
+        worker_poll_seconds=0.05,
+        worker_maintenance_seconds=0.2,
+    )
+    rt = DepotRuntime(cfg, store=segment_store, pool=pg_pool, otp_provider=otp)
+
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="embtest", maintainer="M", takedown_contact="c@example.test")
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        aid = rt.accounts.resolve_or_create_account(
+            conn, VerifiedIdentity(provider="oidc", subject="emb-sub", contact="emb@example.test")
+        )
+        t1 = add_texts(
+            conn, segment_store, rt.dict_store, aid, [NewTextInput(text="Embedded worker sample.", licenses=("CC0-1.0",))]
+        )[0]
+        decide_texts(conn, aid, "admitted", [t1], reason="ok")
+        snap = create_snapshot(conn, note="embedded")
+
+    with TestClient(create_app(rt)) as client:
+        assert rt._embedded_worker is not None
+        assert rt._embedded_worker.is_alive
+
+        assert client.post("/api/auth/otp/start", json={"email": "emb@example.test"}).status_code == 200
+        code = sent_codes[-1][1]
+        assert client.post("/api/auth/otp/verify", json={"email": "emb@example.test", "code": code}).status_code == 200
+
+        freeze_r = client.post(f"/api/snapshots/{snap['id']}/freeze")
+        assert freeze_r.status_code == 202
+        job_id = freeze_r.json()["id"]
+
+        # Do NOT call run_worker_once manually: the embedded daemon thread must complete the job.
+        deadline = time.monotonic() + 5.0
+        state = None
+        while time.monotonic() < deadline:
+            state = client.get(f"/api/jobs/{job_id}").json()["state"]
+            if state == "done":
+                break
+            time.sleep(0.05)
+        assert state == "done", f"embedded worker did not complete job {job_id} in time (state={state})"
+
+        with pg_pool.connection() as conn:
+            manifest = read_frozen_manifest(conn, segment_store, snap["id"])
+            assert manifest["row_count"] == 1
+
+    assert rt._embedded_worker is None

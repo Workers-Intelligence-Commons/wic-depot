@@ -47,6 +47,13 @@ class DepotRuntime:
                 statement_timeout_ms=statement_timeout_ms,
             )
         )
+        # Embedded workers run long jobs/compactions without the HTTP statement_timeout.
+        self._owns_worker_pool = pool is None and config.embedded_worker
+        self.worker_pool = (
+            DatabasePool(config.postgres_dsn, min_size=1, max_size=2, statement_timeout_ms=None)
+            if self._owns_worker_pool
+            else self.pool
+        )
         self.store = store if store is not None else build_segment_store(config)
         self.dict_store = ZstdDictStore(self.store)
         self.reader = ContentReader(self.store, self.dict_store)
@@ -66,6 +73,7 @@ class DepotRuntime:
             )
         )
         self.invalidator = CacheInvalidator(config.postgres_dsn, self.reader)
+        self._embedded_worker = None
         self._started = False
 
     def start(self) -> None:
@@ -78,10 +86,25 @@ class DepotRuntime:
         if not self.invalidator.wait_ready(timeout=10.0):
             self.invalidator.stop()
             raise RuntimeError("CacheInvalidator did not become ready")
+        if self.config.embedded_worker:
+            from .worker import EmbeddedWorker
+
+            self._embedded_worker = EmbeddedWorker(
+                self,
+                pool=self.worker_pool,
+                poll_seconds=self.config.worker_poll_seconds,
+                maintenance_seconds=self.config.worker_maintenance_seconds,
+            )
+            self._embedded_worker.start()
         self._started = True
 
     def close(self) -> None:
+        if self._embedded_worker is not None:
+            self._embedded_worker.stop()
+            self._embedded_worker = None
         self.invalidator.stop()
+        if self._owns_worker_pool:
+            self.worker_pool.close()
         if self._owns_pool:
             self.pool.close()
         self._started = False
