@@ -52,6 +52,31 @@ class S3SegmentStore:
         status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
         return code, status
 
+    def ensure_bucket_exists(self) -> None:
+        """Create the configured S3 bucket if it does not exist yet."""
+        try:
+            self._client.head_bucket(Bucket=self.config.bucket)
+            return
+        except ClientError as error:
+            code, status = self._error_code(error)
+            if status != 404 and code not in ("404", "NoSuchBucket", "NotFound"):
+                raise StorageIOError(f"failed to check bucket {self.config.bucket!r}: {error}") from error
+        except BotoCoreError as error:
+            raise StorageIOError(f"failed to check bucket {self.config.bucket!r}: {error}") from error
+
+        kwargs: dict = {"Bucket": self.config.bucket}
+        if self.config.region and self.config.region != "us-east-1":
+            kwargs["CreateBucketConfiguration"] = {"LocationConstraint": self.config.region}
+        try:
+            self._client.create_bucket(**kwargs)
+        except ClientError as error:
+            code, status = self._error_code(error)
+            if code in ("BucketAlreadyOwnedByYou", "BucketAlreadyExists") or status == 409:
+                return
+            raise StorageIOError(f"failed to create bucket {self.config.bucket!r}: {error}") from error
+        except BotoCoreError as error:
+            raise StorageIOError(f"failed to create bucket {self.config.bucket!r}: {error}") from error
+
     def assert_versioning_disabled(self) -> None:
         """Raise VersioningEnabledError if the segment bucket keeps old object versions."""
         try:
@@ -72,25 +97,45 @@ class S3SegmentStore:
                 "disable versioning so deleted segments do not leave old versions behind"
             )
 
+    @staticmethod
+    def _read_chunk(stream: BinaryIO, target_size: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < target_size:
+            piece = stream.read(target_size - len(buf))
+            if not piece:
+                break
+            buf.extend(piece)
+        return bytes(buf)
+
     def put(self, key: str, data: bytes | BinaryIO) -> StoredObject:
         clean = validate_key(key)
         full_key = f"{self._prefix}{clean}"
         if isinstance(data, (bytes, bytearray, memoryview)):
             raw = bytes(data)
-        else:
-            raw = data.read()
-        digest = hashlib.sha256(raw).digest()
+            digest = hashlib.sha256(raw).digest()
+            try:
+                if len(raw) > self.config.multipart_threshold:
+                    self._put_multipart_bytes(full_key, raw)
+                else:
+                    self._client.put_object(Bucket=self.config.bucket, Key=full_key, Body=raw)
+            except (ClientError, BotoCoreError) as error:
+                raise StorageIOError(f"failed to upload {clean}: {error}") from error
+            return StoredObject(clean, len(raw), digest)
+
+        part_size = max(5 << 20, self.config.multipart_threshold // 2)
+        first = self._read_chunk(data, part_size)
         try:
-            if len(raw) > self.config.multipart_threshold:
-                self._put_multipart(full_key, raw)
-            else:
-                self._client.put_object(Bucket=self.config.bucket, Key=full_key, Body=raw)
+            if len(first) < part_size:
+                digest = hashlib.sha256(first).digest()
+                self._client.put_object(Bucket=self.config.bucket, Key=full_key, Body=first)
+                return StoredObject(clean, len(first), digest)
+            total_size, digest = self._put_multipart_stream(full_key, first, data, part_size)
+            return StoredObject(clean, total_size, digest)
         except (ClientError, BotoCoreError) as error:
             raise StorageIOError(f"failed to upload {clean}: {error}") from error
-        return StoredObject(clean, len(raw), digest)
 
-    def _put_multipart(self, full_key: str, raw: bytes) -> None:
-        part_size = max(8 << 20, self.config.multipart_threshold // 2)
+    def _put_multipart_bytes(self, full_key: str, raw: bytes) -> None:
+        part_size = max(5 << 20, self.config.multipart_threshold // 2)
         created = self._client.create_multipart_upload(Bucket=self.config.bucket, Key=full_key)
         upload_id = created["UploadId"]
         parts = []
@@ -111,6 +156,50 @@ class S3SegmentStore:
                 UploadId=upload_id,
                 MultipartUpload={"Parts": parts},
             )
+        except BaseException:
+            try:
+                self._client.abort_multipart_upload(
+                    Bucket=self.config.bucket, Key=full_key, UploadId=upload_id
+                )
+            except (ClientError, BotoCoreError):
+                pass
+            raise
+
+    def _put_multipart_stream(
+        self,
+        full_key: str,
+        first_chunk: bytes,
+        stream: BinaryIO,
+        part_size: int,
+    ) -> tuple[int, bytes]:
+        created = self._client.create_multipart_upload(Bucket=self.config.bucket, Key=full_key)
+        upload_id = created["UploadId"]
+        hasher = hashlib.sha256()
+        total_size = 0
+        parts = []
+        index = 1
+        chunk: bytes | None = first_chunk
+        try:
+            while chunk:
+                hasher.update(chunk)
+                total_size += len(chunk)
+                resp = self._client.upload_part(
+                    Bucket=self.config.bucket,
+                    Key=full_key,
+                    PartNumber=index,
+                    UploadId=upload_id,
+                    Body=chunk,
+                )
+                parts.append({"ETag": resp["ETag"], "PartNumber": index})
+                index += 1
+                chunk = self._read_chunk(stream, part_size)
+            self._client.complete_multipart_upload(
+                Bucket=self.config.bucket,
+                Key=full_key,
+                UploadId=upload_id,
+                MultipartUpload={"Parts": parts},
+            )
+            return total_size, hasher.digest()
         except BaseException:
             try:
                 self._client.abort_multipart_upload(

@@ -11,6 +11,7 @@ from ..ports.segment_store import SegmentStore
 from ..repositories import snapshots as snapshots_repo
 from ..repositories.lookups import owner_names
 from ..repositories.segment_reader import ContentReader
+from .snapshot_freeze import SnapshotFreezeInProgress, _read_parquet_rows, read_frozen_manifest
 from .snapshots import get_snapshot, get_snapshot_sets, resolve_texts_at_bound
 
 ENTRY_DTYPE = np.dtype([("length", "<i8"), ("owner", "<u2"), ("number", "<u4")])
@@ -30,29 +31,50 @@ def build_sizes_cache(
     store: SegmentStore,
     snapshot_id: str,
 ) -> dict:
-    """Build and store the 14-byte-per-entry sorted sizes cache in SegmentStore."""
+    """Build and store the 14-byte-per-entry sorted sizes cache in SegmentStore.
+
+    Reads from frozen Parquet shards when a ready archive exists so it still works
+    after old history partitions have been dropped; falls back to PostgreSQL otherwise.
+    """
     snap = get_snapshot(conn, snapshot_id)
     parts = get_snapshot_sets(conn, snapshot_id)
     owners = sorted({owner for _, owner, _, _ in parts}, key=str.encode)
     rank_of = {owner: idx for idx, owner in enumerate(owners)}
-    o_id_by_name = {v: k for k, v in owner_names(conn).items()}
+
+    frozen_manifest = None
+    try:
+        frozen_manifest = read_frozen_manifest(conn, store, snapshot_id)
+    except (NotFound, SnapshotFreezeInProgress):
+        frozen_manifest = None
 
     chunks: list[np.ndarray] = []
-    for _part_no, owner_name, bound, bm in parts:
-        owner_id = o_id_by_name[owner_name]
-        rank = rank_of[owner_name]
-        nums = [int(n) for n in bm]
-        for offset in range(0, len(nums), 5000):
-            batch = nums[offset : offset + 5000]
-            resolved = resolve_texts_at_bound(conn, owner_id, bound, batch)
-            valid = [(resolved[n]["content_length"], rank, n) for n in batch if n in resolved]
-            if not valid:
+    if frozen_manifest is not None:
+        for sh in frozen_manifest["shards"]:
+            rows = _read_parquet_rows(store, sh["object_key"], int(sh["byte_size"]))
+            if not rows:
                 continue
-            arr = np.empty(len(valid), dtype=ENTRY_DTYPE)
-            arr["length"] = [v[0] for v in valid]
-            arr["owner"] = [v[1] for v in valid]
-            arr["number"] = [v[2] for v in valid]
+            arr = np.empty(len(rows), dtype=ENTRY_DTYPE)
+            arr["length"] = [int(r["content_length"]) for r in rows]
+            arr["owner"] = [rank_of[r["owner"]] for r in rows]
+            arr["number"] = [int(r["text_num"]) for r in rows]
             chunks.append(arr)
+    else:
+        o_id_by_name = {v: k for k, v in owner_names(conn).items()}
+        for _part_no, owner_name, bound, bm in parts:
+            owner_id = o_id_by_name[owner_name]
+            rank = rank_of[owner_name]
+            nums = [int(n) for n in bm]
+            for offset in range(0, len(nums), 5000):
+                batch = nums[offset : offset + 5000]
+                resolved = resolve_texts_at_bound(conn, owner_id, bound, batch)
+                valid = [(resolved[n]["content_length"], rank, n) for n in batch if n in resolved]
+                if not valid:
+                    continue
+                arr = np.empty(len(valid), dtype=ENTRY_DTYPE)
+                arr["length"] = [v[0] for v in valid]
+                arr["owner"] = [v[1] for v in valid]
+                arr["number"] = [v[2] for v in valid]
+                chunks.append(arr)
 
     entries = np.concatenate(chunks) if chunks else np.empty(0, dtype=ENTRY_DTYPE)
     if len(entries):

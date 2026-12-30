@@ -46,6 +46,8 @@ class ServiceConfig:
     request_bytes: int = 16 << 20
     max_json_values: int = 1_000_000
     request_seconds: float = 90.0
+    max_concurrent_requests: int = 256
+    s3_auto_create_bucket: bool = True
     auto_migrate: bool = False
     compact_min_bytes: int = 64 << 20
 
@@ -126,6 +128,8 @@ class ServiceConfig:
             request_bytes=int(src.get("DEPOT_REQUEST_BYTES") or str(16 << 20)),
             max_json_values=int(src.get("DEPOT_MAX_JSON_VALUES") or "1000000"),
             request_seconds=float(src.get("DEPOT_REQUEST_SECONDS") or "90"),
+            max_concurrent_requests=int(src.get("DEPOT_CONNECTIONS") or "256"),
+            s3_auto_create_bucket=_parse_bool(src.get("DEPOT_S3_AUTO_CREATE_BUCKET"), True),
             auto_migrate=_parse_bool(src.get("DEPOT_AUTO_MIGRATE"), False),
             compact_min_bytes=int(src.get("DEPOT_COMPACT_MIN_BYTES") or str(64 << 20)),
         )
@@ -137,6 +141,8 @@ def build_segment_store(config: ServiceConfig) -> SegmentStore:
         if config.s3_config is None:
             raise ValueError("s3_config is required when segment_backend == 's3'")
         store = S3SegmentStore(config.s3_config)
+        if config.s3_auto_create_bucket:
+            store.ensure_bucket_exists()
         store.assert_versioning_disabled()
         return store
     return LocalSegmentStore(config.segments_dir)

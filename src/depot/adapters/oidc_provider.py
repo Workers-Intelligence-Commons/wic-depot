@@ -122,22 +122,32 @@ class OidcAuthProvider:
 
         subject = str(claims["sub"])
         contact = claims.get("email")
+        email_verified = claims.get("email_verified")
+        if contact and email_verified is not True:
+            raise InvalidCredentials("OIDC email claim is not verified")
         if not contact and token_data.get("access_token") and doc.get("userinfo_endpoint"):
             userinfo = self._get_json(
                 doc["userinfo_endpoint"],
                 headers={"Authorization": f"Bearer {token_data['access_token']}"},
             )
             contact = userinfo.get("email")
+            if contact and userinfo.get("email_verified") is not True:
+                raise InvalidCredentials("OIDC userinfo email claim is not verified")
         if not contact or not isinstance(contact, str):
             raise InvalidCredentials("OIDC provider did not supply a verified contact email")
 
         return VerifiedIdentity(provider=self.name, subject=subject, contact=contact.strip().lower())
 
+    _MAX_RESPONSE_BYTES = 1 << 20  # 1 MiB
+
     def _get_json(self, url: str, headers: dict[str, str] | None = None) -> dict:
         req = urllib.request.Request(url, headers=headers or {}, method="GET")
         try:
             with urllib.request.urlopen(req, timeout=self.config.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                raw = resp.read(self._MAX_RESPONSE_BYTES + 1)
+                if len(raw) > self._MAX_RESPONSE_BYTES:
+                    raise ProviderError(f"OIDC GET {url} exceeded {self._MAX_RESPONSE_BYTES} bytes")
+                return json.loads(raw.decode("utf-8"))
         except (OSError, ValueError, urllib.error.URLError) as error:
             raise ProviderError(f"OIDC GET {url} failed: {error}") from error
 
@@ -151,7 +161,10 @@ class OidcAuthProvider:
         )
         try:
             with urllib.request.urlopen(req, timeout=self.config.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                raw = resp.read(self._MAX_RESPONSE_BYTES + 1)
+                if len(raw) > self._MAX_RESPONSE_BYTES:
+                    raise ProviderError(f"OIDC POST {url} exceeded {self._MAX_RESPONSE_BYTES} bytes")
+                return json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as error:
             if 400 <= error.code < 500:
                 raise InvalidCredentials(f"OIDC token endpoint rejected code ({error.code})") from error

@@ -4,9 +4,10 @@ from pathlib import Path
 
 import psycopg
 
+from ..repositories import snapshots as snapshots_repo
 from ..repositories.counts import read_counts
 from ..repositories.database import apply_migrations
-from ..repositories.lookups import add_license, init_depot, list_licenses
+from ..repositories.lookups import add_license, get_about, init_depot, list_licenses
 
 
 def initialize_depot(
@@ -16,15 +17,36 @@ def initialize_depot(
     maintainer: str,
     takedown_contact: str,
     upstream_url: str | None = None,
-) -> int:
+    if_not_exists: bool = False,
+) -> int | None:
     """Apply pending migrations and initialize depot metadata."""
     apply_migrations(conn)
+    if if_not_exists:
+        try:
+            get_about(conn)
+            return None
+        except Exception:
+            pass
     return init_depot(
         conn,
         name=name,
         maintainer=maintainer,
         takedown_contact=takedown_contact,
         upstream_url=upstream_url,
+    )
+
+
+def prune_history_partitions(
+    conn: psycopg.Connection,
+    *,
+    keep_recent_snapshots: int = 2,
+    min_keep_change_id: int | None = None,
+) -> list[str]:
+    """Drop old history partitions covered by ready frozen snapshots."""
+    return snapshots_repo.drop_old_history_partitions(
+        conn,
+        keep_recent_snapshots=keep_recent_snapshots,
+        min_keep_change_id=min_keep_change_id,
     )
 
 

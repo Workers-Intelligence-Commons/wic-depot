@@ -115,6 +115,7 @@ def local_oidc_server():
                 "aud": "wic-depot-test",
                 "sub": info["sub"],
                 "email": info["email"],
+                "email_verified": info.get("email_verified", True),
                 "nonce": info["nonce"],
                 "iat": now,
                 "exp": now + 300,
@@ -157,6 +158,17 @@ def test_oidc_email_otp_linking_sessions_and_privacy(pg_pool: DatabasePool, loca
         verifier, challenge = generate_pkce_pair()
         auth_url = oidc.authorization_url(state="s1", nonce="n1", code_challenge=challenge)
         assert "code_challenge_method=S256" in auth_url
+
+        # Unverified OIDC email claim must be rejected.
+        issued_codes["code-unverified"] = {
+            "sub": "oidc-sub-unver",
+            "email": "unver@example.org",
+            "email_verified": False,
+            "nonce": "nu",
+        }
+        with pytest.raises(InvalidCredentials):
+            oidc.exchange_and_verify(code="code-unverified", code_verifier=verifier, expected_nonce="nu")
+
         issued_codes["code-alice-1"] = {"sub": "oidc-sub-alice", "email": "alice@example.org", "nonce": "n1"}
         ident_alice = oidc.exchange_and_verify(code="code-alice-1", code_verifier=verifier, expected_nonce="n1")
         alice_id = accounts.resolve_or_create_account(conn, ident_alice)

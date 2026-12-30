@@ -38,7 +38,7 @@ export function SnapshotsView({ authenticated }: { authenticated: boolean }) {
 
   async function freezeSnap(id: string) {
     setError(null);
-    const res = await apiPost<{ shard_count?: number; shards: unknown[] }>(
+    const res = await apiPost<{ id: number; state: string }>(
       `/api/snapshots/${encodeURIComponent(id)}/freeze`,
       {},
     );
@@ -46,7 +46,7 @@ export function SnapshotsView({ authenticated }: { authenticated: boolean }) {
       setError(res.detail);
       return;
     }
-    setMessage(`Froze snapshot ${id} into ${res.data.shards.length} Parquet shard(s).`);
+    setMessage(`Queued Parquet freeze job #${res.data.id} for ${id} (${res.data.state}).`);
   }
 
   return (

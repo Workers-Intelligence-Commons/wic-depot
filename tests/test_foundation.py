@@ -136,6 +136,83 @@ def test_segment_store_contract(segment_store):
         segment_store.read_range("segments/l0/one.pack", 0, 1)
 
 
+def test_s3_auto_creates_missing_bucket_and_streams_multipart(s3_endpoint):
+    from depot.adapters import S3Config, S3SegmentStore
+    from depot.config import ServiceConfig, build_segment_store
+
+    endpoint, access_key, secret_key, _bucket = s3_endpoint
+    fresh_bucket = f"autocreate-{uuid.uuid4().hex[:10]}"
+    cfg = ServiceConfig(
+        postgres_dsn="postgresql://unused",
+        identity_secret=b"s" * 32,
+        segment_backend="s3",
+        s3_config=S3Config(
+            endpoint_url=endpoint,
+            bucket=fresh_bucket,
+            access_key=access_key,
+            secret_key=secret_key,
+            multipart_threshold=6 << 20,
+        ),
+        s3_auto_create_bucket=True,
+    )
+    store = build_segment_store(cfg)
+    assert isinstance(store, S3SegmentStore)
+    assert store.list_keys() == []
+
+    # Stream > part_size through a BinaryIO without buffering whole stream via .read().
+    class _ChunkedStream:
+        def __init__(self, data: bytes):
+            self._buf = io.BytesIO(data)
+            self.max_read_arg = 0
+
+        def read(self, n: int = -1) -> bytes:
+            if n == -1:
+                raise AssertionError("S3SegmentStore.put must not call unbounded data.read()")
+            self.max_read_arg = max(self.max_read_arg, n)
+            return self._buf.read(n)
+
+    payload = (b"0123456789ABCDEF" * 64) * (6 * 1024)  # 6 MiB > 5 MiB part_size
+    stream = _ChunkedStream(payload)
+    stored = store.put("segments/dedicated/streamed.pack", stream)
+    assert stored.byte_size == len(payload)
+    assert stored.sha256 == hashlib.sha256(payload).digest()
+    assert stream.max_read_arg <= (6 << 20)
+    assert store.read_range("segments/dedicated/streamed.pack", 0, len(payload)) == payload
+
+
+def test_content_reader_invalidation_epoch_blocks_stale_fill(pg_pool: DatabasePool, segment_store):
+    from depot.repositories.lookups import add_license, init_depot
+    from depot.repositories.segment_dicts import ZstdDictStore
+    from depot.repositories.segment_reader import ContentReader
+    from depot.services.accounts import AccountService
+    from depot.ports import VerifiedIdentity
+    from depot.services.catalog import NewTextInput, add_texts
+    from depot.domain import ids
+
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="epoch", maintainer="M", takedown_contact="c@example.test")
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        accts = AccountService(b"e" * 32)
+        aid = accts.resolve_or_create_account(conn, VerifiedIdentity(provider="oidc", subject="s", contact="e@example.test"))
+        tid = add_texts(conn, segment_store, ZstdDictStore(segment_store), aid, [NewTextInput(text="secret payload", licenses=("CC0-1.0",))])[0]
+        owner_id = conn.execute("SELECT id FROM owners WHERE name = 'epoch'").fetchone()[0]
+        t_num = ids.number(tid)
+        sha = bytes.fromhex(conn.execute("SELECT parts->0->>'hash' FROM content_versions WHERE owner_id = %s AND text_num = %s", (owner_id, t_num)).fetchone()[0])
+
+        reader = ContentReader(segment_store, ZstdDictStore(segment_store))
+        orig_decompress = reader.dict_store.decompress
+
+        def _race_decompress(*args, **kwargs):
+            reader.invalidate_text(owner_id, t_num)
+            return orig_decompress(*args, **kwargs)
+
+        reader.dict_store.decompress = _race_decompress
+        got = reader.read_part(conn, owner_id, t_num, sha)
+        assert got == b"secret payload"
+        # Stale in-flight read must NOT repopulate cache after invalidate_text fired.
+        assert (owner_id, t_num, sha) not in reader._cache
+
+
 def test_s3_assert_versioning_disabled(s3_endpoint):
     endpoint, access_key, secret_key, bucket = s3_endpoint
     store = S3SegmentStore(

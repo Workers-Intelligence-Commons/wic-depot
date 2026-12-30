@@ -679,7 +679,7 @@ def load_text_credit_row(conn: psycopg.Connection, owner_id: int, text_num: int,
     else:
         h_row = conn.execute(
             """
-            SELECT kind_id, title, authors, address, licenses, notice_id
+            SELECT change_id, kind_id, title, authors, address, licenses, notice_id
             FROM texts_history
             WHERE owner_id = %s AND text_num = %s AND revision = %s
             """,
@@ -687,12 +687,19 @@ def load_text_credit_row(conn: psycopg.Connection, owner_id: int, text_num: int,
         ).fetchone()
         if h_row is None:
             raise NotFound(f"text {text_id} revision {revision} not found")
-        kind_id, title, authors, address, lic_ids, notice_id = h_row
-        cur_tags = conn.execute(
-            "SELECT tags FROM texts_current WHERE owner_id = %s AND text_num = %s",
-            (owner_id, text_num),
-        ).fetchone()
-        tag_ids = cur_tags[0] if cur_tags else []
+        change_id, kind_id, title, authors, address, lic_ids, notice_id = h_row
+        tag_rows = conn.execute(
+            """
+            SELECT tag_id FROM taggings_open
+            WHERE owner_id = %s AND text_num = %s AND joined_change <= %s
+            UNION
+            SELECT tag_id FROM taggings_history
+            WHERE owner_id = %s AND text_num = %s
+              AND joined_change <= %s AND left_change > %s
+            """,
+            (owner_id, text_num, int(change_id), owner_id, text_num, int(change_id), int(change_id)),
+        ).fetchall()
+        tag_ids = sorted(int(r[0]) for r in tag_rows)
     score_rows = fetch_text_scores(conn, owner_id, text_num)
     return kind_id, title, authors, address, lic_ids, tag_ids, notice_id, score_rows
 

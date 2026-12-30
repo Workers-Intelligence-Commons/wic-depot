@@ -90,7 +90,7 @@ def replace_frozen_snapshot(
     """Commit new manifest/shard rows and return previously stored object keys to delete."""
     old_keys: list[str] = []
     prev = conn.execute(
-        "SELECT manifest_key FROM frozen_snapshots WHERE snapshot_id = %s",
+        "SELECT manifest_key FROM frozen_snapshots WHERE snapshot_id = %s FOR UPDATE",
         (snapshot_pk,),
     ).fetchone()
     if prev is not None and not str(prev[0]).startswith("building:"):
@@ -136,12 +136,28 @@ def replace_frozen_snapshot(
     return old_keys
 
 
+def fetch_frozen_snapshot_state(conn: psycopg.Connection, snapshot_pk: int) -> tuple[str, bytes, str] | None:
+    row = conn.execute(
+        "SELECT manifest_key, manifest_sha256, state FROM frozen_snapshots WHERE snapshot_id = %s",
+        (snapshot_pk,),
+    ).fetchone()
+    return None if row is None else (row[0], bytes(row[1]), str(row[2]))
+
+
 def fetch_frozen_manifest_ref(conn: psycopg.Connection, snapshot_pk: int) -> tuple[str, bytes] | None:
     row = conn.execute(
-        "SELECT manifest_key, manifest_sha256 FROM frozen_snapshots WHERE snapshot_id = %s",
+        "SELECT manifest_key, manifest_sha256 FROM frozen_snapshots WHERE snapshot_id = %s AND state = 'ready'",
         (snapshot_pk,),
     ).fetchone()
     return None if row is None else (row[0], bytes(row[1]))
+
+
+def has_pending_erasure_tasks_for_snapshot(conn: psycopg.Connection, snapshot_id: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM erasure_snapshot_tasks WHERE snapshot_id = %s AND state = 'pending' LIMIT 1",
+        (snapshot_id,),
+    ).fetchone()
+    return row is not None
 
 
 def fetch_affected_frozen_snapshot_ids(

@@ -28,15 +28,29 @@ class MigrationChecksumMismatch(MigrationError):
 class DatabasePool:
     """Manages pooled psycopg v3 connections with autocommit and prepared statements."""
 
-    def __init__(self, dsn: str, *, min_size: int = 1, max_size: int = 10, open_pool: bool = True):
+    def __init__(
+        self,
+        dsn: str,
+        *,
+        min_size: int = 1,
+        max_size: int = 10,
+        open_pool: bool = True,
+        statement_timeout_ms: int | None = None,
+    ):
         self.dsn = dsn
+
+        def _configure(conn: psycopg.Connection) -> None:
+            conn.prepared_max = 200
+            if statement_timeout_ms is not None and statement_timeout_ms > 0:
+                conn.execute(f"SET statement_timeout = {int(statement_timeout_ms)}", prepare=False)
+
         self._pool = ConnectionPool(
             conninfo=dsn,
             min_size=min_size,
             max_size=max_size,
             open=open_pool,
             kwargs={"autocommit": True, "prepare_threshold": 0},
-            configure=lambda conn: setattr(conn, "prepared_max", 200),
+            configure=_configure,
         )
 
     @contextmanager

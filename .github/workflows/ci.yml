@@ -1,4 +1,4 @@
-# The tests and container image builds, on every push and pull request.
+# The tests and container image build, on every push and pull request.
 name: ci
 
 on:
@@ -30,4 +30,3 @@ jobs:
         with:
           submodules: true
       - run: docker build -f Dockerfile -t wic-depot-ci .
-      - run: docker build -f deploy/Dockerfile -t wic-depot-deploy-ci .

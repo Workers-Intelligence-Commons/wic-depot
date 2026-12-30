@@ -151,10 +151,14 @@ def fetch_snapshot_set_rows(conn, snapshot_pk: int) -> list[tuple[int, int, int,
 def fetch_current_texts_for_bound(conn, owner_id: int, nums: Sequence[int]) -> list[tuple]:
     return conn.execute(
         """
-        SELECT text_num, revision, change_id, kind_id, content_version, content_length, content_bytes,
-               tags, licenses, notice_id, title, authors, address
-        FROM texts_current
-        WHERE owner_id = %s AND text_num = ANY(%s)
+        SELECT t.text_num, t.revision, t.change_id, t.kind_id, t.content_version,
+               COALESCE(cv.char_length, t.content_length),
+               COALESCE(cv.byte_length, t.content_bytes),
+               t.tags, t.licenses, t.notice_id, t.title, t.authors, t.address
+        FROM texts_current t
+        LEFT JOIN content_versions cv
+          ON cv.owner_id = t.owner_id AND cv.text_num = t.text_num AND cv.version = t.content_version
+        WHERE t.owner_id = %s AND t.text_num = ANY(%s)
         """,
         (owner_id, list(nums)),
     ).fetchall()
@@ -163,12 +167,16 @@ def fetch_current_texts_for_bound(conn, owner_id: int, nums: Sequence[int]) -> l
 def fetch_history_texts_at_bound(conn, owner_id: int, nums: Sequence[int], bound_change_id: int) -> list[tuple]:
     return conn.execute(
         """
-        SELECT DISTINCT ON (text_num)
-            text_num, revision, change_id, kind_id, content_version, content_length, content_bytes,
-            licenses, notice_id, title, authors, address
-        FROM texts_history
-        WHERE owner_id = %s AND text_num = ANY(%s) AND change_id <= %s
-        ORDER BY text_num, revision DESC
+        SELECT DISTINCT ON (h.text_num)
+            h.text_num, h.revision, h.change_id, h.kind_id, h.content_version,
+            COALESCE(cv.char_length, h.content_length),
+            COALESCE(cv.byte_length, h.content_bytes),
+            h.licenses, h.notice_id, h.title, h.authors, h.address
+        FROM texts_history h
+        LEFT JOIN content_versions cv
+          ON cv.owner_id = h.owner_id AND cv.text_num = h.text_num AND cv.version = h.content_version
+        WHERE h.owner_id = %s AND h.text_num = ANY(%s) AND h.change_id <= %s
+        ORDER BY h.text_num, h.revision DESC
         """,
         (owner_id, list(nums), bound_change_id),
     ).fetchall()
@@ -237,7 +245,7 @@ def drop_old_history_partitions(
         SELECT MIN(s.at_change_id)
         FROM snapshots s
         LEFT JOIN frozen_snapshots fs ON fs.snapshot_id = s.id
-        WHERE fs.snapshot_id IS NULL
+        WHERE fs.snapshot_id IS NULL OR fs.state <> 'ready'
         """
     ).fetchone()
     unfrozen_min = None if unfrozen_min_row[0] is None else int(unfrozen_min_row[0])

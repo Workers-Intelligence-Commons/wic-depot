@@ -3,9 +3,12 @@
 from fastapi import FastAPI
 
 from ...config import ServiceConfig
+from ...runtime import DepotRuntime
 from .app import create_app
 
 
 def create_asgi_app() -> FastAPI:
     """Build the FastAPI application from environment variables without import-time side effects."""
-    return create_app(ServiceConfig.from_env())
+    cfg = ServiceConfig.from_env()
+    rt = DepotRuntime(cfg, statement_timeout_ms=int(cfg.request_seconds * 1000))
+    return create_app(rt)

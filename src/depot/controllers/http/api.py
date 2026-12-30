@@ -20,10 +20,17 @@ from depot.services.catalog import (
     show_text,
 )
 from depot.services.erasures import ask_erasure, decide_erasure, get_erasure, list_erasures
-from depot.services.jobs import JobBusy, enqueue_mass_update, get_job, list_jobs
+from depot.services.jobs import (
+    JobBusy,
+    enqueue_mass_update,
+    enqueue_snapshot_freeze,
+    enqueue_snapshot_sizes,
+    get_job,
+    list_jobs,
+)
 from depot.services.search import ScoreFilter, SearchFilter, search_texts
-from depot.services.snapshot_freeze import find_affected_frozen_snapshots, freeze_snapshot
-from depot.services.snapshot_sizes import build_sizes_cache, read_sizes_page
+from depot.services.snapshot_freeze import find_affected_frozen_snapshots
+from depot.services.snapshot_sizes import read_sizes_page
 from depot.services.snapshots import create_snapshot, get_snapshot, list_snapshots
 
 from ...runtime import DepotRuntime
@@ -59,31 +66,31 @@ class _ScoreFilterModel(BaseModel):
 
 class _SearchBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    ids: list[str] | None = None
-    statuses: list[str] = Field(default_factory=list)
-    kinds: list[str] = Field(default_factory=list)
-    tags: list[str] = Field(default_factory=list)
-    licenses: list[str] = Field(default_factory=list)
+    ids: list[str] | None = Field(default=None, max_length=10_000)
+    statuses: list[str] = Field(default_factory=list, max_length=100)
+    kinds: list[str] = Field(default_factory=list, max_length=100)
+    tags: list[str] = Field(default_factory=list, max_length=100)
+    licenses: list[str] = Field(default_factory=list, max_length=100)
     decision_id: str | None = None
     search: str | None = None
     in_text: bool = False
     whole_words: bool = False
-    scores: list[_ScoreFilterModel] = Field(default_factory=list)
+    scores: list[_ScoreFilterModel] = Field(default_factory=list, max_length=100)
     order: str = "id"
     descending: bool = False
-    after: list[int] | None = None
-    before: list[int] | None = None
+    after: list[int] | None = Field(default=None, max_length=4)
+    before: list[int] | None = Field(default=None, max_length=4)
     limit: int = Field(default=50, ge=1, le=500)
 
 
 class _AddTextBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: str
-    licenses: list[str] = Field(min_length=1)
+    licenses: list[str] = Field(min_length=1, max_length=100)
     kind: str = "plain"
     title: str | None = None
-    authors: list[str] | None = None
-    tags: list[str] = Field(default_factory=list)
+    authors: list[str] | None = Field(default=None, max_length=100)
+    tags: list[str] = Field(default_factory=list, max_length=100)
     address: str | None = None
     notice: str | None = None
 
@@ -97,9 +104,9 @@ class _CreditsBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     title: str | None = None
     clear_title: bool = False
-    authors: list[str] | None = None
+    authors: list[str] | None = Field(default=None, max_length=100)
     clear_authors: bool = False
-    tags: list[str] | None = None
+    tags: list[str] | None = Field(default=None, max_length=100)
     clear_tags: bool = False
     address: str | None = None
     clear_address: bool = False
@@ -141,7 +148,7 @@ class _NeedleBody(BaseModel):
 class _AskErasureBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     reason: str | None = None
-    needles: list[_NeedleBody] = Field(min_length=1)
+    needles: list[_NeedleBody] = Field(min_length=1, max_length=1000)
 
 
 class _DecideErasureBody(BaseModel):
@@ -366,7 +373,7 @@ def build_api_router(runtime: DepotRuntime) -> APIRouter:
             )
 
     @router.get("/texts/{text_id}")
-    def api_show_text(text_id: str, characters: int | None = Query(default=None, ge=1)):
+    def api_show_text(text_id: str, characters: int | None = Query(default=None, ge=1, le=1_000_000)):
         with runtime.pool.connection() as conn:
             return show_text(conn, runtime.reader, text_id, characters=characters)
 
@@ -466,17 +473,22 @@ def build_api_router(runtime: DepotRuntime) -> APIRouter:
     @router.post("/snapshots", status_code=201)
     def api_create_snapshot(request: Request, body: _SnapshotCreateBody):
         with runtime.pool.connection() as conn:
-            _require_account(conn, runtime, request)
+            acct_id = _require_account(conn, runtime, request)
             snap = create_snapshot(conn, note=body.note, name=body.name)
             if body.build_sizes:
-                build_sizes_cache(conn, runtime.store, snap["id"])
+                sizes_job = enqueue_snapshot_sizes(conn, snapshot_id=snap["id"], account_id=acct_id)
+                return {**snap, "sizes_job": _serialize_job(sizes_job)}
             return snap
 
-    @router.post("/snapshots/{snapshot_id}/freeze")
+    @router.post("/snapshots/{snapshot_id}/freeze", status_code=202)
     def api_freeze_snapshot(request: Request, snapshot_id: str):
         with runtime.pool.connection() as conn:
-            _require_account(conn, runtime, request)
-            return freeze_snapshot(conn, runtime.store, snapshot_id)
+            acct_id = _require_account(conn, runtime, request)
+            try:
+                job = enqueue_snapshot_freeze(conn, snapshot_id=snapshot_id, account_id=acct_id)
+            except JobBusy as err:
+                return problem_response("refused", str(err), status=409)
+            return _serialize_job(job)
 
     @router.get("/snapshots/{snapshot_id}/sizes")
     def api_sizes_page(

@@ -450,3 +450,64 @@ def test_physical_erasure_complete_local_and_s3(pg_dsn, pg_pool, segment_store):
             neighbor_shown = show_text(conn, reader2, neighbor)
             assert "INNOCENT_NEIGHBOR_CONTENT" in neighbor_shown["text"]
             assert show_text(conn, reader2, victim_partial)["text"] == "KEEP_BEFORE  KEEP_AFTER"
+
+
+def test_concurrent_erasure_on_same_segment_never_leaks_secret(pg_dsn: str, pg_pool: DatabasePool, segment_store):
+    """Regression for L1 #1: E2 arriving during E1's segment rewrite must retry and erase E2's bytes."""
+    init_kwargs = dict(name="race", maintainer="M", takedown_contact="c@example.test")
+    with pg_pool.connection() as conn:
+        init_depot(conn, **init_kwargs)
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        acct_id = AccountService(b"r" * 32).resolve_or_create_account(
+            conn, VerifiedIdentity(provider="oidc", subject="race-u", contact="r@example.test")
+        )
+        dict_store = ZstdDictStore(segment_store)
+        reader = ContentReader(segment_store, dict_store)
+        secret_e1 = "SECRET_E1_UNIQUE_AAA_999"
+        secret_e2 = "SECRET_E2_UNIQUE_BBB_888"
+        keep_txt = "SURVIVING_NEIGHBOR_CCC_777"
+        t1, t2, t3 = add_texts(
+            conn,
+            segment_store,
+            dict_store,
+            acct_id,
+            [
+                NewTextInput(text=secret_e1, licenses=("CC0-1.0",)),
+                NewTextInput(text=secret_e2, licenses=("CC0-1.0",)),
+                NewTextInput(text=keep_txt, licenses=("CC0-1.0",)),
+            ],
+        )
+        compact_staging(conn, segment_store)
+
+        e1 = ask_erasure(conn, reader, [v1_erasure.Needle(text=t1, start=None, end=None, field=None, version=1)])
+        e1_row = decide_erasure(conn, segment_store, dict_store, reader, acct_id, e1, "admitted")
+
+        injected = {"done": False}
+        e2_pk_holder: dict[str, int] = {}
+        orig_put = segment_store.put
+
+        def racing_put(key, data):
+            if not injected["done"] and key.startswith("segments/l"):
+                injected["done"] = True
+                with pg_pool.connection() as c2:
+                    e2 = ask_erasure(c2, reader, [v1_erasure.Needle(text=t2, start=None, end=None, field=None, version=1)])
+                    e2_row = decide_erasure(c2, segment_store, dict_store, reader, acct_id, e2, "admitted")
+                    e2_pk_holder["pk"] = e2_row["pk"]
+            return orig_put(key, data)
+
+        segment_store.put = racing_put
+        try:
+            run_physical_erasure_pass(conn, segment_store, erasure_id=e1_row["pk"])
+            assert injected["done"]
+            run_physical_erasure_pass(conn, segment_store, erasure_id=e2_pk_holder["pk"])
+        finally:
+            segment_store.put = orig_put
+
+        for obj_key in segment_store.list_keys("segments/"):
+            blob = _decompress_if_zstd(segment_store.read_range(obj_key, 0, segment_store.size(obj_key)))
+            assert secret_e1.encode() not in blob
+            assert secret_e2.encode() not in blob
+            assert keep_txt.encode() in blob
+
+        e2_state = conn.execute("SELECT physical_state FROM erasures WHERE id = %s", (e2_pk_holder["pk"],)).fetchone()[0]
+        assert e2_state == "completed"

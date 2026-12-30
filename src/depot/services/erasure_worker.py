@@ -13,6 +13,7 @@ from ..repositories import erasure_worker as repo
 from ..repositories.segment_compactor import DEFAULT_MAX_COALESCED, DEFAULT_MERGE_GAP
 from ..repositories.segment_reader import ContentReader
 from .erasures import ERASURE_CHANNEL
+from .snapshot_freeze import SnapshotFreezeInProgress
 
 REPACKABLE_TABLES = frozenset(
     {
@@ -140,10 +141,14 @@ class CacheInvalidator:
 class PhysicalErasureReport:
     erasures_completed: int = 0
     erasures_still_pending: int = 0
+    erasures_deferred: int = 0
     segments_rewritten: int = 0
     segments_deleted: int = 0
     snapshots_rewritten: int = 0
     repack_methods: dict[str, str] = field(default_factory=dict)
+
+
+MAX_SEGMENT_REWRITE_ATTEMPTS = 8
 
 
 def _rewrite_segment(
@@ -151,78 +156,118 @@ def _rewrite_segment(
     store: SegmentStore,
     segment_id: int,
 ) -> tuple[bool, bool]:
-    seg_row = repo.fetch_segment_metadata(conn, segment_id)
-    if seg_row is None or seg_row[3] == "deleted":
-        return False, False
-
-    old_key, level, dedicated, _state = seg_row[0], int(seg_row[1]), bool(seg_row[2]), seg_row[3]
-    surviving = repo.fetch_surviving_locations(conn, segment_id)
-
-    if not surviving:
+    for _attempt in range(MAX_SEGMENT_REWRITE_ATTEMPTS):
         with conn.transaction():
-            repo.mark_segment_obsolete(conn, segment_id)
+            repo.set_repeatable_read_readonly(conn)
+            seg_row = repo.fetch_segment_metadata(conn, segment_id)
+            if seg_row is None or seg_row[3] == "deleted":
+                return False, False
+            old_key, level, dedicated, _state = seg_row[0], int(seg_row[1]), bool(seg_row[2]), seg_row[3]
+            captured_task_ids = repo.fetch_pending_segment_task_ids_for_segment(conn, segment_id)
+            captured_set = set(captured_task_ids)
+            surviving = repo.fetch_surviving_locations(conn, segment_id)
+
+        if not surviving:
+            with conn.transaction():
+                locked = repo.lock_segment_for_update(conn, segment_id)
+                if locked is None or locked[3] == "deleted":
+                    return False, False
+                if repo.fetch_surviving_locations(conn, segment_id):
+                    continue
+                current_pending = repo.fetch_pending_segment_task_ids_for_segment(conn, segment_id)
+                if any(tid not in captured_set for tid in current_pending):
+                    continue
+                repo.mark_segment_obsolete(conn, segment_id)
+            store.delete(old_key)
+            with conn.transaction():
+                repo.mark_segment_deleted_for_tasks(conn, segment_id, captured_task_ids)
+            return False, True
+
+        by_offset = sorted(
+            [(int(off), int(ln), int(o), int(n), bytes(h), int(ek)) for o, n, h, ek, off, ln in surviving],
+            key=lambda item: item[0],
+        )
+        raw_parts: dict[tuple[int, int, bytes], bytes] = {}
+        span_start = by_offset[0][0]
+        span_end = span_start + by_offset[0][1]
+        span_items = [by_offset[0]]
+        for item in by_offset[1:]:
+            off, ln = item[0], item[1]
+            if off - span_end <= DEFAULT_MERGE_GAP and (off + ln - span_start) <= DEFAULT_MAX_COALESCED:
+                span_items.append(item)
+                span_end = max(span_end, off + ln)
+            else:
+                blob = store.read_range(old_key, span_start, span_end - span_start)
+                for s_off, s_ln, o, n, h, _ek in span_items:
+                    raw_parts[(o, n, h)] = blob[s_off - span_start : s_off - span_start + s_ln]
+                span_start, span_end = off, off + ln
+                span_items = [item]
+        blob = store.read_range(old_key, span_start, span_end - span_start)
+        for s_off, s_ln, o, n, h, _ek in span_items:
+            raw_parts[(o, n, h)] = blob[s_off - span_start : s_off - span_start + s_ln]
+
+        buf = bytearray()
+        entries: list[tuple[int, int, bytes, int, int]] = []
+        for o, n, h, _ek, _old_off, _old_len in surviving:
+            pk = (int(o), int(n), bytes(h))
+            payload = raw_parts[pk]
+            new_off = len(buf)
+            buf.extend(payload)
+            entries.append((pk[0], pk[1], pk[2], new_off, len(payload)))
+
+        min_key = int(surviving[0][3])
+        max_key = int(surviving[-1][3])
+        prefix = "segments/dedicated" if dedicated else f"segments/l{level}"
+        new_key = f"{prefix}/{uuid.uuid4().hex}.pack"
+        stored = store.put(new_key, buf)
+
+        retry = False
+        new_seg_id: int | None = None
+        aborted = False
+        with conn.transaction():
+            locked = repo.lock_segment_for_update(conn, segment_id)
+            if locked is None or locked[3] != "active":
+                aborted = True
+            else:
+                current_pending = repo.fetch_pending_segment_task_ids_for_segment(conn, segment_id)
+                if any(tid not in captured_set for tid in current_pending) or (
+                    repo.count_matching_locations(conn, segment_id, entries) != len(entries)
+                ):
+                    retry = True
+                else:
+                    new_seg_id = repo.swap_segment_pointers(
+                        conn,
+                        old_segment_id=segment_id,
+                        object_key=stored.key,
+                        level=level,
+                        min_export_key=min_key,
+                        max_export_key=max_key,
+                        byte_size=stored.byte_size,
+                        part_count=len(entries),
+                        sha256=stored.sha256,
+                        dedicated=dedicated,
+                        entries=entries,
+                    )
+
+        if aborted:
+            store.delete(stored.key)
+            return False, False
+        if retry:
+            store.delete(stored.key)
+            continue
+
+        assert new_seg_id is not None
         store.delete(old_key)
         with conn.transaction():
-            repo.mark_segment_deleted_and_tasks_done(conn, segment_id)
-        return False, True
+            repo.mark_segment_deleted_for_tasks(
+                conn,
+                segment_id,
+                captured_task_ids,
+                redirect_segment_id=new_seg_id,
+            )
+        return True, True
 
-    by_offset = sorted(
-        [(int(off), int(ln), int(o), int(n), bytes(h), int(ek)) for o, n, h, ek, off, ln in surviving],
-        key=lambda item: item[0],
-    )
-    raw_parts: dict[tuple[int, int, bytes], bytes] = {}
-    span_start = by_offset[0][0]
-    span_end = span_start + by_offset[0][1]
-    span_items = [by_offset[0]]
-    for item in by_offset[1:]:
-        off, ln = item[0], item[1]
-        if off - span_end <= DEFAULT_MERGE_GAP and (off + ln - span_start) <= DEFAULT_MAX_COALESCED:
-            span_items.append(item)
-            span_end = max(span_end, off + ln)
-        else:
-            blob = store.read_range(old_key, span_start, span_end - span_start)
-            for s_off, s_ln, o, n, h, _ek in span_items:
-                raw_parts[(o, n, h)] = blob[s_off - span_start : s_off - span_start + s_ln]
-            span_start, span_end = off, off + ln
-            span_items = [item]
-    blob = store.read_range(old_key, span_start, span_end - span_start)
-    for s_off, s_ln, o, n, h, _ek in span_items:
-        raw_parts[(o, n, h)] = blob[s_off - span_start : s_off - span_start + s_ln]
-
-    buf = bytearray()
-    entries: list[tuple[int, int, bytes, int, int]] = []
-    for o, n, h, _ek, _old_off, _old_len in surviving:
-        pk = (int(o), int(n), bytes(h))
-        payload = raw_parts[pk]
-        new_off = len(buf)
-        buf.extend(payload)
-        entries.append((pk[0], pk[1], pk[2], new_off, len(payload)))
-
-    min_key = int(surviving[0][3])
-    max_key = int(surviving[-1][3])
-    prefix = "segments/dedicated" if dedicated else f"segments/l{level}"
-    new_key = f"{prefix}/{uuid.uuid4().hex}.pack"
-    stored = store.put(new_key, buf)
-
-    with conn.transaction():
-        repo.swap_segment_pointers(
-            conn,
-            old_segment_id=segment_id,
-            object_key=stored.key,
-            level=level,
-            min_export_key=min_key,
-            max_export_key=max_key,
-            byte_size=stored.byte_size,
-            part_count=len(entries),
-            sha256=stored.sha256,
-            dedicated=dedicated,
-            entries=entries,
-        )
-
-    store.delete(old_key)
-    with conn.transaction():
-        repo.mark_segment_deleted_and_tasks_done(conn, segment_id)
-    return True, True
+    raise RuntimeError(f"segment {segment_id} rewrite conflicted {MAX_SEGMENT_REWRITE_ATTEMPTS} times")
 
 
 def sweep_obsolete_segments(conn: psycopg.Connection, store: SegmentStore) -> int:
@@ -274,7 +319,11 @@ def run_physical_erasure_pass(
 
             if snapshot_rewriter is not None:
                 for task_id, snap_id in repo.fetch_pending_snapshot_tasks(conn, eid):
-                    snapshot_rewriter(conn, store, snap_id, eid)
+                    try:
+                        snapshot_rewriter(conn, store, snap_id, eid)
+                    except SnapshotFreezeInProgress:
+                        report.erasures_deferred += 1
+                        continue
                     with conn.transaction():
                         repo.mark_snapshot_task_done(conn, task_id)
                     report.snapshots_rewritten += 1

@@ -17,7 +17,9 @@ from ..repositories.lookups import owner_names, parse_entity_id
 from ..repositories.segment_reader import ContentReader
 
 IN_TEXT_MAX_CANDIDATES = 10_000
+IN_TEXT_BATCH_SIZE = 64
 ORDERS = ("id", "status", "length")
+_CURSOR_LENS = {"id": 2, "status": 3, "length": 3}
 _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
@@ -78,19 +80,6 @@ def _has_narrowing_filter(flt: SearchFilter, counts_map: dict[str, dict[str, tup
     return False
 
 
-def _order_exprs(order: str, descending: bool) -> tuple[str, list[str]]:
-    if order not in ORDERS:
-        raise Refused(f"unsupported order {order!r}; expected one of {', '.join(ORDERS)}")
-    direction = "DESC" if descending else "ASC"
-    if order == "id":
-        return f"t.owner_id {direction}, t.text_num {direction}", ["owner_id", "text_num"]
-    if order == "status":
-        return f"t.status {direction}, t.owner_id {direction}, t.text_num {direction}", ["status", "owner_id", "text_num"]
-    return f"t.content_length {direction}, t.owner_id {direction}, t.text_num {direction}", [
-        "content_length", "owner_id", "text_num"
-    ]
-
-
 def _word_matches(text: str, word: str, whole_words: bool) -> bool:
     if not whole_words:
         return word.lower() in text.lower()
@@ -98,89 +87,80 @@ def _word_matches(text: str, word: str, whole_words: bool) -> bool:
     return re.search(pattern, text, re.IGNORECASE) is not None
 
 
-def _build_where(conn: psycopg.Connection, flt: SearchFilter) -> tuple[list[str], list, bool]:
-    clauses: list[str] = []
-    params: list = []
-
+def _resolve_filter_spec(
+    conn: psycopg.Connection,
+    flt: SearchFilter,
+    *,
+    order: str,
+    descending: bool,
+    cursor: tuple | None,
+    fetch_limit: int,
+) -> repo.SearchQuerySpec | None:
+    include_pairs: tuple[tuple[int, int], ...] | None = None
     if flt.ids is not None:
         if not flt.ids:
-            return ["FALSE"], [], True
-        owners, nums = [], []
+            return None
+        resolved_ids: list[tuple[int, int]] = []
         for tid in dict.fromkeys(flt.ids):
             try:
-                o_id, t_num = parse_entity_id(conn, tid)
+                resolved_ids.append(parse_entity_id(conn, tid))
             except Exception:
                 continue
-            owners.append(o_id)
-            nums.append(t_num)
-        if not owners:
-            return ["FALSE"], [], True
-        clauses.append("(t.owner_id, t.text_num) IN (SELECT * FROM unnest(%s::SMALLINT[], %s::BIGINT[]))")
-        params.extend([owners, nums])
+        if not resolved_ids:
+            return None
+        include_pairs = tuple(resolved_ids)
 
-    if flt.unticked:
-        owners, nums = [], []
-        for tid in dict.fromkeys(flt.unticked):
-            try:
-                o_id, t_num = parse_entity_id(conn, tid)
-            except Exception:
-                continue
-            owners.append(o_id)
-            nums.append(t_num)
-        if owners:
-            clauses.append(
-                "NOT EXISTS (SELECT 1 FROM unnest(%s::SMALLINT[], %s::BIGINT[]) AS u(o, n) "
-                "WHERE t.owner_id = u.o AND t.text_num = u.n)"
-            )
-            params.extend([owners, nums])
+    exclude_list: list[tuple[int, int]] = []
+    for tid in dict.fromkeys(flt.unticked):
+        try:
+            exclude_list.append(parse_entity_id(conn, tid))
+        except Exception:
+            continue
 
-    if flt.statuses:
-        clauses.append("t.status = ANY(%s::SMALLINT[])")
-        params.append([status_to_int(s) for s in dict.fromkeys(flt.statuses)])
+    status_codes = tuple(status_to_int(s) for s in dict.fromkeys(flt.statuses))
 
+    kind_ids: tuple[int, ...] = ()
     if flt.kinds:
-        k_ids = repo.fetch_kind_ids_by_names(conn, list(dict.fromkeys(flt.kinds)))
-        if not k_ids:
-            return ["FALSE"], [], True
-        clauses.append("t.kind_id = ANY(%s::SMALLINT[])")
-        params.append(k_ids)
+        found_k = repo.fetch_kind_ids_by_names(conn, list(dict.fromkeys(flt.kinds)))
+        if not found_k:
+            return None
+        kind_ids = tuple(found_k)
 
+    tag_ids: tuple[int, ...] = ()
     if flt.tags:
         unique_tags = list(dict.fromkeys(flt.tags))
-        found = repo.fetch_tag_id_map_by_names(conn, unique_tags)
-        if len(found) != len(unique_tags):
-            return ["FALSE"], [], True
-        clauses.append("t.tags @> %s::SMALLINT[]")
-        params.append(sorted(found.values()))
+        found_t = repo.fetch_tag_id_map_by_names(conn, unique_tags)
+        if len(found_t) != len(unique_tags):
+            return None
+        tag_ids = tuple(sorted(found_t.values()))
 
+    license_ids: tuple[int, ...] = ()
     if flt.licenses:
-        l_ids = repo.fetch_license_ids_by_codes(conn, list(dict.fromkeys(flt.licenses)))
-        if not l_ids:
-            return ["FALSE"], [], True
-        clauses.append("t.licenses && %s::SMALLINT[]")
-        params.append(sorted(l_ids))
+        found_l = repo.fetch_license_ids_by_codes(conn, list(dict.fromkeys(flt.licenses)))
+        if not found_l:
+            return None
+        license_ids = tuple(sorted(found_l))
 
+    decision_targets: list[tuple[int, tuple[int, ...]]] = []
     if flt.decision_id is not None:
         try:
             d_owner, d_num = parse_entity_id(conn, flt.decision_id)
         except Exception:
-            return ["FALSE"], [], True
+            return None
         dec_id = repo.fetch_decision_id(conn, d_owner, d_num)
         if dec_id is None:
-            return ["FALSE"], [], True
+            return None
         target_rows = repo.fetch_decision_targets(conn, dec_id)
         if not target_rows:
-            return ["FALSE"], [], True
-        sub_clauses = []
+            return None
         for t_owner, bm_bytes in target_rows:
-            nums = [int(x) for x in FrozenBitMap.deserialize(bm_bytes)]
+            nums = tuple(int(x) for x in FrozenBitMap.deserialize(bm_bytes))
             if nums:
-                sub_clauses.append("(t.owner_id = %s AND t.text_num = ANY(%s::BIGINT[]))")
-                params.extend([t_owner, nums])
-        if not sub_clauses:
-            return ["FALSE"], [], True
-        clauses.append(f"({' OR '.join(sub_clauses)})")
+                decision_targets.append((t_owner, nums))
+        if not decision_targets:
+            return None
 
+    score_filters: list[repo.ScoreQueryFilter] = []
     for sf in flt.scores:
         name = sf.name.strip()
         if not name:
@@ -190,30 +170,32 @@ def _build_where(conn: psycopg.Connection, flt: SearchFilter) -> tuple[list[str]
                 raise Refused(f"score bound must be a finite number, got {bound!r}")
         score_id = repo.fetch_score_id_by_name(conn, name)
         if score_id is None:
-            return ["FALSE"], [], True
-        conds = ["ts.score_id = %s", "ts.owner_id = t.owner_id", "ts.text_num = t.text_num"]
-        params.append(score_id)
-        if sf.low is not None:
-            conds.append("ts.value >= %s")
-            params.append(float(sf.low))
-        if sf.high is not None:
-            conds.append("ts.value <= %s")
-            params.append(float(sf.high))
-        clauses.append(f"EXISTS (SELECT 1 FROM text_scores ts WHERE {' AND '.join(conds)})")
+            return None
+        score_filters.append(repo.ScoreQueryFilter(score_id=score_id, low=sf.low, high=sf.high))
 
+    title_tsquery: str | None = None
     if flt.search and not flt.in_text:
         tsq, words = _build_prefix_tsquery(flt.search)
         if tsq is not None:
-            clauses.append(
-                "EXISTS (SELECT 1 FROM text_titles tt "
-                "WHERE tt.owner_id = t.owner_id AND tt.text_num = t.text_num "
-                "AND tt.title_tsv @@ to_tsquery('simple', %s))"
-            )
-            params.append(tsq)
+            title_tsquery = tsq
         elif words:
-            return ["FALSE"], [], True
+            return None
 
-    return clauses, params, False
+    return repo.SearchQuerySpec(
+        include_pairs=include_pairs,
+        exclude_pairs=tuple(exclude_list),
+        status_codes=status_codes,
+        kind_ids=kind_ids,
+        tag_ids=tag_ids,
+        license_ids=license_ids,
+        decision_targets=tuple(decision_targets),
+        score_filters=tuple(score_filters),
+        title_tsquery=title_tsquery,
+        order=order,
+        descending=descending,
+        cursor=cursor,
+        fetch_limit=fetch_limit,
+    )
 
 
 def search_texts(
@@ -235,6 +217,8 @@ def search_texts(
         raise Refused("limit must be >= 1")
     if window < 1:
         raise Refused("window must be >= 1")
+    if order not in ORDERS:
+        raise Refused(f"unsupported order {order!r}; expected one of {', '.join(ORDERS)}")
 
     counts_map = read_counts(conn, include_pending=True)
     if flt.in_text:
@@ -246,26 +230,28 @@ def search_texts(
                 f"to at most {IN_TEXT_MAX_CANDIDATES} items"
             )
 
-    order_sql, cursor_fields = _order_exprs(order, descending != (before is not None))
-    clauses, params, impossible = _build_where(conn, flt)
-    if impossible:
+    place = before if before is not None else after
+    cursor: tuple | None = None
+    if place is not None:
+        expected_len = _CURSOR_LENS[order]
+        if len(place) != expected_len:
+            raise Refused(f"cursor for order {order!r} must have {expected_len} values")
+        cursor = tuple(place)
+
+    effective_desc = descending != (before is not None)
+    fetch_limit = min(limit + 1, window + 1) if not flt.in_text else (IN_TEXT_MAX_CANDIDATES + 1)
+    spec = _resolve_filter_spec(
+        conn,
+        flt,
+        order=order,
+        descending=effective_desc,
+        cursor=cursor,
+        fetch_limit=fetch_limit,
+    )
+    if spec is None:
         return {"rows": [], "next": None, "previous": None, "partial": False}
 
-    place = before if before is not None else after
-    if place is not None:
-        if len(place) != len(cursor_fields):
-            raise Refused(f"cursor for order {order!r} must have {len(cursor_fields)} values")
-        cmp_op = "<" if (descending != (before is not None)) else ">"
-        col_sql = ", ".join(f"t.{f}" for f in cursor_fields)
-        ph_sql = ", ".join(["%s"] * len(cursor_fields))
-        clauses.append(f"({col_sql}) {cmp_op} ({ph_sql})")
-        params.extend(place)
-
-    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    fetch_limit = min(limit + 1, window + 1) if not flt.in_text else (IN_TEXT_MAX_CANDIDATES + 1)
-    raw_rows = repo.query_texts_page(
-        conn, where_sql=where_sql, order_sql=order_sql, params=params, fetch_limit=fetch_limit
-    )
+    raw_rows = repo.query_texts_page(conn, spec)
 
     partial = False
     matched_rows = raw_rows
@@ -277,18 +263,28 @@ def search_texts(
         words = [w for w in (flt.search or "").split() if w]
         if words:
             filtered = []
-            for r in raw_rows:
-                o_id, t_num, title, parts_json = int(r[0]), int(r[1]), r[10] or "", r[12]
-                part_keys = [(o_id, t_num, bytes.fromhex(p["hash"])) for p in parts_json]
-                raw_map = reader.read_batch(conn, part_keys) if part_keys else {}
-                body = b"".join(raw_map[k] for k in part_keys).decode("utf-8")
-                if all(
-                    _word_matches(title, w, flt.whole_words) or _word_matches(body, w, flt.whole_words)
-                    for w in words
-                ):
-                    filtered.append(r)
-                    if len(filtered) >= limit + 1:
-                        break
+            for offset in range(0, len(raw_rows), IN_TEXT_BATCH_SIZE):
+                chunk = raw_rows[offset : offset + IN_TEXT_BATCH_SIZE]
+                batch_keys = []
+                row_keys: list[list[tuple[int, int, bytes]]] = []
+                for r in chunk:
+                    o_id, t_num, parts_json = int(r[0]), int(r[1]), r[12]
+                    keys = [(o_id, t_num, bytes.fromhex(p["hash"])) for p in parts_json]
+                    row_keys.append(keys)
+                    batch_keys.extend(keys)
+                raw_map = reader.read_batch(conn, batch_keys) if batch_keys else {}
+                for r, keys in zip(chunk, row_keys):
+                    title = r[10] or ""
+                    body = b"".join(raw_map[k] for k in keys).decode("utf-8")
+                    if all(
+                        _word_matches(title, w, flt.whole_words) or _word_matches(body, w, flt.whole_words)
+                        for w in words
+                    ):
+                        filtered.append(r)
+                        if len(filtered) >= limit + 1:
+                            break
+                if len(filtered) >= limit + 1:
+                    break
             matched_rows = filtered
     elif len(raw_rows) > window and limit >= window:
         partial = True

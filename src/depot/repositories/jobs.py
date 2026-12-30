@@ -313,6 +313,26 @@ def finish_job(conn: psycopg.Connection, job_id: int, *, state: str = "done") ->
         return _row_to_job(row)
 
 
+def requeue_job(conn: psycopg.Connection, job_id: int) -> JobRecord:
+    """Return a running job to queued state without marking it failed."""
+    with conn.transaction():
+        row = conn.execute(
+            f"""
+            UPDATE jobs
+            SET state = 'queued',
+                worker_id = NULL,
+                lease_expires_at = NULL,
+                updated_at = now()
+            WHERE id = %s
+            RETURNING {_JOB_COLUMNS}
+            """,
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            raise NotFound(f"job {job_id} not found")
+        return _row_to_job(row)
+
+
 def fail_job(conn: psycopg.Connection, job_id: int, error: str) -> JobRecord:
     """Mark a job failed with a message (never raw text content)."""
     with conn.transaction():

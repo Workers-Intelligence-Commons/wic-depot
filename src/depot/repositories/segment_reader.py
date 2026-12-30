@@ -34,7 +34,14 @@ class ContentReader:
         self.cache_bytes = cache_bytes
         self._held_bytes = 0
         self._cache: OrderedDict[PartKey, bytes] = OrderedDict()
+        self._global_epoch = 0
+        self._text_epochs: dict[tuple[int, int], int] = {}
         self._lock = threading.Lock()
+
+    def _capture_epochs(self, keys: Sequence[PartKey]) -> tuple[int, dict[tuple[int, int], int]]:
+        pairs = {(k[0], k[1]) for k in keys}
+        with self._lock:
+            return self._global_epoch, {p: self._text_epochs.get(p, 0) for p in pairs}
 
     def _cache_get(self, key: PartKey) -> bytes | None:
         with self._lock:
@@ -43,10 +50,21 @@ class ContentReader:
                 self._cache.move_to_end(key)
             return value
 
-    def _cache_put(self, key: PartKey, value: bytes) -> None:
+    def _cache_put(
+        self,
+        key: PartKey,
+        value: bytes,
+        *,
+        expected_global_epoch: int | None = None,
+        expected_text_epoch: int | None = None,
+    ) -> None:
         if len(value) > self.cache_bytes:
             return
         with self._lock:
+            if expected_global_epoch is not None and self._global_epoch != expected_global_epoch:
+                return
+            if expected_text_epoch is not None and self._text_epochs.get((key[0], key[1]), 0) != expected_text_epoch:
+                return
             existing = self._cache.pop(key, None)
             if existing is not None:
                 self._held_bytes -= len(existing)
@@ -57,15 +75,18 @@ class ContentReader:
                 self._held_bytes -= len(evicted)
 
     def invalidate_text(self, owner_id: int, text_num: int) -> None:
-        """Drop all cached parts belonging to one text."""
+        """Drop all cached parts belonging to one text and bump its invalidation epoch."""
         with self._lock:
+            pair = (owner_id, text_num)
+            self._text_epochs[pair] = self._text_epochs.get(pair, 0) + 1
             doomed = [key for key in self._cache if key[0] == owner_id and key[1] == text_num]
             for key in doomed:
                 self._held_bytes -= len(self._cache.pop(key))
 
     def clear_cache(self) -> None:
-        """Drop every cached part from RAM."""
+        """Drop every cached part from RAM and bump the global invalidation epoch."""
         with self._lock:
+            self._global_epoch += 1
             self._cache.clear()
             self._held_bytes = 0
 
@@ -105,6 +126,8 @@ class ContentReader:
         if not missing:
             return results
 
+        global_epoch, text_epochs = self._capture_epochs(missing)
+
         owners = [k[0] for k in missing]
         nums = [k[1] for k in missing]
         hashes = [k[2] for k in missing]
@@ -137,7 +160,12 @@ class ContentReader:
                     raise PartNotFound(f"staged payload missing for part {key[0]}-{key[1]}:{key[2].hex()}")
                 raw = self.dict_store.decompress(conn, bytes(staged_payload), codec, dict_id=did)
                 results[key] = raw
-                self._cache_put(key, raw)
+                self._cache_put(
+                    key,
+                    raw,
+                    expected_global_epoch=global_epoch,
+                    expected_text_epoch=text_epochs.get((key[0], key[1]), 0),
+                )
             else:
                 if object_key is None or offset is None or length is None:
                     raise PartNotFound(f"segment metadata missing for part {key[0]}-{key[1]}:{key[2].hex()}")
@@ -158,10 +186,10 @@ class ContentReader:
                     span_items.append(item)
                     span_end = max(span_end, offset + length)
                 else:
-                    self._fetch_span(conn, object_key, span_start, span_end, span_items, results)
+                    self._fetch_span(conn, object_key, span_start, span_end, span_items, results, global_epoch, text_epochs)
                     span_start, span_end = offset, offset + length
                     span_items = [item]
-            self._fetch_span(conn, object_key, span_start, span_end, span_items, results)
+            self._fetch_span(conn, object_key, span_start, span_end, span_items, results, global_epoch, text_epochs)
 
         return results
 
@@ -173,10 +201,17 @@ class ContentReader:
         span_end: int,
         span_items: list[tuple[int, int, PartKey, str, int | None]],
         results: dict[PartKey, bytes],
+        global_epoch: int,
+        text_epochs: dict[tuple[int, int], int],
     ) -> None:
         blob = self.store.read_range(object_key, span_start, span_end - span_start)
         for offset, length, key, codec, dict_id in span_items:
             payload = blob[offset - span_start : offset - span_start + length]
             raw = self.dict_store.decompress(conn, payload, codec, dict_id=dict_id)
             results[key] = raw
-            self._cache_put(key, raw)
+            self._cache_put(
+                key,
+                raw,
+                expected_global_epoch=global_epoch,
+                expected_text_epoch=text_epochs.get((key[0], key[1]), 0),
+            )

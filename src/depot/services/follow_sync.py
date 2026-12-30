@@ -13,12 +13,15 @@ from ..ports.segment_store import SegmentStore
 from ..repositories import erasures as erasures_repo
 from ..repositories import follow_sync as repo
 from ..repositories.changes import record_change
+from ..repositories.counts import CountDelta, record_deltas
 from ..repositories.jobs import enqueue_job
 from ..repositories.lookups import ensure_owner, get_about, owner_id_by_name
 from ..repositories.segment_compactor import stage_part
 from ..repositories.segment_dicts import ZstdDictStore
 from .erasures import ERASURE_CHANNEL
 from .snapshot_freeze import find_affected_frozen_snapshots
+
+FOLLOW_PARTS_BATCH_SIZE = 4096
 
 
 def pull_from_upstream(
@@ -81,11 +84,13 @@ def pull_from_upstream(
                 if not repo.part_exists_locally(conn, ids.owner(text_id), ids.number(text_id), bytes.fromhex(sha_hex))
             ]
             if missing_parts:
-                for item in transport.parts(missing_parts):
-                    if item.get("missing"):
-                        continue
-                    fetched_map[(item["id"], item["hash"])] = base64.b64decode(item["data_b64"])
-                    parts_fetched += 1
+                for offset in range(0, len(missing_parts), FOLLOW_PARTS_BATCH_SIZE):
+                    chunk = missing_parts[offset : offset + FOLLOW_PARTS_BATCH_SIZE]
+                    for item in transport.parts(chunk):
+                        if item.get("missing"):
+                            continue
+                        fetched_map[(item["id"], item["hash"])] = base64.b64decode(item["data_b64"])
+                        parts_fetched += 1
 
         with conn.transaction(), conn.cursor() as cur:
             pull_change_id = record_change(cur, "pull")
@@ -100,6 +105,7 @@ def pull_from_upstream(
             }
             notice_pk_by_upstream_id = repo.sync_notices(cur, batch.get("notices", []), pull_change_id)
 
+            deltas: list[CountDelta] = []
             erasure_invalidated: set[tuple[int, int]] = set()
             for er in batch.get("erasures", []):
                 er_pk = repo.upsert_follower_erasure(cur, er, pull_change_id)
@@ -116,11 +122,14 @@ def pull_from_upstream(
                             continue
                         rem_pairs.append((rem_oid, rem_num))
                         erasure_invalidated.add((rem_oid, rem_num))
-                        deleted, notices, segs, tables = repo.remove_text_for_follower_erasure(cur, rem_oid, rem_num)
+                        deleted, notices, segs, tables, del_deltas = repo.remove_text_for_follower_erasure(
+                            cur, rem_oid, rem_num
+                        )
                         texts_removed += deleted
                         cand_notices.update(notices)
                         aff_segs.update(segs)
                         repack_tbls.update(tables)
+                        deltas.extend(del_deltas)
                     orphaned_n = erasures_repo.delete_orphaned_notices(cur, list(cand_notices))
                     if orphaned_n:
                         repack_tbls.add("notices")
@@ -132,14 +141,8 @@ def pull_from_upstream(
                     else:
                         repo.set_erasure_state(cur, er_pk, "completed", completed=True)
 
-            for dec in batch.get("decisions", []):
-                up_aid = int(dec["account_id"])
-                local_aid = account_id_map.get(up_aid)
-                if local_aid is None:
-                    local_aid = repo.map_upstream_account(cur, upstream_owner_id, up_aid)
-                    account_id_map[up_aid] = local_aid
-                repo.upsert_decision_and_targets(cur, dec, local_aid, pull_change_id)
-
+            post_cut_pairs: list[tuple[int, int]] = []
+            post_cut_segments: set[int] = set()
             for cv in batch.get("content_versions", []):
                 c_oid = ensure_owner(cur, cv["owner"])
                 c_num = int(cv["text_num"])
@@ -171,23 +174,50 @@ def pull_from_upstream(
                 )
                 if invalidated:
                     erasure_invalidated.add((c_oid, c_num))
+                    post_cut_pairs.append((c_oid, c_num))
                 if stale_segments:
-                    cut_er_pk = repo.insert_post_cut_erasure_tasks(cur, local_owner_id, pull_change_id, stale_segments)
-                    enqueue_job(cur, kind="erasure", spec={"erasure_id": cut_er_pk}, priority=1, dedup_key=f"erasure:{cut_er_pk}")
+                    post_cut_segments.update(stale_segments)
+
+            if post_cut_pairs or post_cut_segments:
+                post_cut_snaps = find_affected_frozen_snapshots(cur, [], post_cut_pairs, []) if post_cut_pairs else []
+                if post_cut_segments or post_cut_snaps:
+                    cut_repack = {"content_versions", "content_locations"}
+                    cut_er_pk = repo.insert_post_cut_erasure_tasks(cur, local_owner_id, pull_change_id)
+                    erasures_repo.enqueue_erasure_followup_tasks(
+                        cur, cut_er_pk, post_cut_segments, post_cut_snaps, cut_repack
+                    )
+                    enqueue_job(
+                        cur,
+                        kind="erasure",
+                        spec={"erasure_id": cut_er_pk},
+                        priority=1,
+                        dedup_key=f"erasure:{cut_er_pk}",
+                    )
 
             for t in batch.get("texts", []):
-                repo.upsert_text_state(
-                    cur,
-                    t,
-                    pull_change_id=pull_change_id,
-                    lic_id_by_code=lic_id_by_code,
-                    kind_id_by_name=kind_id_by_name,
-                    notice_pk_by_upstream_id=notice_pk_by_upstream_id,
+                deltas.extend(
+                    repo.upsert_text_state(
+                        cur,
+                        t,
+                        pull_change_id=pull_change_id,
+                        lic_id_by_code=lic_id_by_code,
+                        kind_id_by_name=kind_id_by_name,
+                        notice_pk_by_upstream_id=notice_pk_by_upstream_id,
+                    )
                 )
+
+            for dec in batch.get("decisions", []):
+                up_aid = int(dec["account_id"])
+                local_aid = account_id_map.get(up_aid)
+                if local_aid is None:
+                    local_aid = repo.map_upstream_account(cur, upstream_owner_id, up_aid)
+                    account_id_map[up_aid] = local_aid
+                deltas.extend(repo.upsert_decision_and_targets(cur, dec, local_aid, pull_change_id))
 
             for snap in batch.get("snapshots", []):
                 repo.upsert_snapshot_with_sets(cur, snap, pull_change_id)
 
+            record_deltas(cur, deltas)
             current_seq = int(batch["next_seq"])
             repo.record_pull(cur, local_owner_id, pull_change_id, upstream_name, current_seq)
             if erasure_invalidated:

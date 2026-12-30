@@ -15,20 +15,17 @@ depot account contact <account_id>
 depot decision contact <decision_id>
 ```
 
-## Quick start with Docker Compose
+## Local development with Docker Compose
 
-Clone the repository with submodules, copy `.env.example` to `.env`, and set the required values (`DEPOT_NAME`, `DEPOT_MAINTAINER`, `DEPOT_TAKEDOWN_CONTACT`, `POSTGRES_PASSWORD`, `DEPOT_IDENTITY_SECRET`, `DEPOT_S3_ACCESS_KEY`, `DEPOT_S3_SECRET_KEY`). Then start the stack:
+Clone the repository with submodules and start the local development stack (PostgreSQL 17, RustFS, `depot` on `http://127.0.0.1:8000`, and `depot-worker`):
 
 ```sh
 git clone --recurse-submodules https://github.com/Workers-Intelligence-Commons/wic-depot
 cd wic-depot
-cp .env.example .env
 docker compose up -d --build --wait
 ```
 
-Compose starts PostgreSQL 17, RustFS (S3-compatible object storage), the stateless `depot` web service on `http://127.0.0.1:8000`, and `depot-worker` for background jobs, physical erasures, compaction, commit-sequence sealing, and counter aggregation. The production Docker image excludes `apsw`, SQLite code, and the one-shot v1-to-v2 transfer script.
-
-To enable HTTPS behind Caddy, set `DOMAIN` and `DEPOT_URL` in `.env` and run `docker compose --profile https up -d --build --wait`.
+All settings already have local-development defaults in `compose.yaml`. Copy `.env.example` to `.env` only when overriding them (for example to configure OIDC or SMTP). Production deployment configuration lives outside this repository. The container image excludes `apsw`, SQLite code, and the one-shot v1-to-v2 transfer script.
 
 ## Running without Docker
 

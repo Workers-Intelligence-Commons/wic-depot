@@ -448,6 +448,21 @@ def test_commit_ordered_http_follow_mvcc_and_privacy(pg_admin_dsn, pg_pool, tmp_
                         dec = zstd.decompress(bytes(blob))
                         assert b"REMOVE_ME_COMPLETELY_99" not in dec
                         assert b"CUT_ME_77" not in dec
+
+                    # Verify follower counts, decision_ids, and post-cut admitted_seq.
+                    from depot.repositories.counts import read_counts
+
+                    fl_counts = read_counts(fconn, include_pending=True)
+                    assert fl_counts.get("texts", {}).get("", (0, 0, 0))[0] == 2  # t_cut + remaining texts
+                    fl_cut_dec = fconn.execute(
+                        "SELECT decision_ids FROM texts_current WHERE owner_id = (SELECT id FROM owners WHERE name = 'upstream') AND text_num = %s",
+                        (ids.number(t_cut),),
+                    ).fetchone()[0]
+                    assert len(fl_cut_dec) >= 1
+                    missing_seq = fconn.execute(
+                        "SELECT count(*) FROM erasures WHERE status = 1 AND admitted_seq IS NULL"
+                    ).fetchone()[0]
+                    assert missing_seq == 0
             finally:
                 server.shutdown()
                 server.server_close()
@@ -459,3 +474,124 @@ def test_commit_ordered_http_follow_mvcc_and_privacy(pg_admin_dsn, pg_pool, tmp_
                 (follower_db,),
             )
             admin.execute(f'DROP DATABASE IF EXISTS "{follower_db}"')
+
+
+def test_erasure_and_partition_drop_respect_building_freeze_and_sizes_from_parquet(pg_pool: DatabasePool, segment_store):
+    """Regression for L1 #4 & L3: building freeze spares partitions and defers erasures without failing."""
+    from depot.config import ServiceConfig
+    from depot.repositories.jobs import get_job
+    from depot.repositories.snapshot_freeze import mark_frozen_building
+    from depot.runtime import DepotRuntime
+    from depot.worker import run_worker_once
+
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="bld", maintainer="M", takedown_contact="c@example.test")
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        acct_id = AccountService(b"b" * 32).resolve_or_create_account(
+            conn, VerifiedIdentity(provider="oidc", subject="bld-u", contact="b@example.test")
+        )
+        dict_store = ZstdDictStore(segment_store)
+        reader = ContentReader(segment_store, dict_store)
+        t1, t2 = add_texts(
+            conn, segment_store, dict_store, acct_id,
+            [NewTextInput(text="Alpha body", licenses=("CC0-1.0",)), NewTextInput(text="Beta body", licenses=("CC0-1.0",))],
+        )
+        decide_texts(conn, acct_id, "admitted", [t1, t2], reason="ok")
+        snap = create_snapshot(conn, note="building test")
+        from depot.services.catalog import retag_texts
+
+        # Create an updated revision so texts_history_p0 has rows.
+        retag_texts(conn, acct_id, [t1], add_tags=["tag1"])
+
+        with conn.transaction():
+            mark_frozen_building(conn, snap["pk"], snap["id"], 1)
+
+        # drop_old_history_partitions must NOT drop partitions needed by a 'building' snapshot.
+        dropped = drop_old_history_partitions(conn, keep_recent_snapshots=0, min_keep_change_id=10_000_000)
+        assert dropped == []
+
+        # Erasure during 'building' must be requeued (not failed) by worker.
+        e_id = ask_erasure(conn, reader, [v1_erasure.Needle(text=t1, start=None, end=None, field=None, version=1)])
+        e_row = decide_erasure(
+            conn, segment_store, dict_store, reader, acct_id, e_id, "admitted",
+            snapshot_finder=find_affected_frozen_snapshots,
+        )
+        job_id = conn.execute("SELECT id FROM jobs WHERE kind = 'erasure' AND dedup_key = %s", (f"erasure:{e_row['pk']}",)).fetchone()[0]
+
+    rt = DepotRuntime(ServiceConfig(postgres_dsn=pg_pool.dsn, identity_secret=b"b" * 32), store=segment_store, pool=pg_pool)
+    assert run_worker_once(rt)
+    with pg_pool.connection() as conn:
+        job_after = get_job(conn, job_id)
+        assert job_after.state == "queued"
+
+        # Now complete the freeze; the post-freeze check scrubs erased t1 immediately.
+        manifest = freeze_snapshot(conn, segment_store, snap["id"])
+        assert manifest["row_count"] == 1
+
+    assert run_worker_once(rt)
+    with pg_pool.connection() as conn:
+        job_done = get_job(conn, job_id)
+        assert job_done.state == "done"
+
+        # Drop old history partitions now that snapshot is 'ready', then build sizes cache from Parquet.
+        dropped2 = drop_old_history_partitions(conn, keep_recent_snapshots=0, min_keep_change_id=10_000_000)
+        assert "texts_history_p0" in dropped2
+        meta = build_sizes_cache(conn, segment_store, snap["id"])
+        assert meta["entry_count"] == 1
+
+
+def test_follow_sync_chunks_over_4096_parts(pg_pool: DatabasePool, segment_store):
+    """Regression for L1 #5: follow_sync must chunk transport.parts() requests to <= 4096 keys."""
+    from depot.repositories.lookups import init_depot
+    from depot.repositories.segment_dicts import ZstdDictStore
+    from depot.services.follow_sync import pull_from_upstream
+
+    chunk_sizes: list[int] = []
+
+    class _ChunkCheckingTransport:
+        def __init__(self):
+            self._called = False
+
+        def head(self):
+            return {"name": "bigup", "commit_seq": 1}
+
+        def changes(self, *, since_seq: int, limit: int):
+            if self._called:
+                return {"events": [], "next_seq": since_seq, "has_more": False}
+            self._called = True
+            parts = [{"hash": f"{i:064x}", "length": 1} for i in range(4200)]
+            return {
+                "events": [{"commit_seq": 1}],
+                "next_seq": 1,
+                "has_more": False,
+                "licenses": [{"code": "CC0-1.0", "name": "CC0", "text": "CC0"}],
+                "kinds": [],
+                "accounts": [],
+                "notices": [],
+                "erasures": [],
+                "decisions": [],
+                "content_versions": [
+                    {
+                        "id": "bigup-1",
+                        "owner": "bigup",
+                        "text_num": 1,
+                        "version": 1,
+                        "kind": "plain",
+                        "parts": parts,
+                        "char_length": 4200,
+                        "byte_length": 4200,
+                    }
+                ],
+                "texts": [],
+                "snapshots": [],
+            }
+
+        def parts(self, keys):
+            chunk_sizes.append(len(keys))
+            return [{"id": tid, "hash": h, "missing": True} for tid, h in keys]
+
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="fl4096", maintainer="M", takedown_contact="c@example.test")
+        pull_from_upstream(conn, segment_store, ZstdDictStore(segment_store), _ChunkCheckingTransport())
+
+    assert chunk_sizes == [4096, 104]

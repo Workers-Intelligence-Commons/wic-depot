@@ -19,8 +19,7 @@ uv run --extra migrate --group browser playwright install --only-shell chromium
 uv run --extra migrate --group browser pytest -v
 ```
 
-CI runs this test suite and builds both `Dockerfile` and `deploy/Dockerfile`
-on every push and pull request.
+CI runs this test suite and builds `Dockerfile` on every push and pull request.
 
 The version is written once, in `pyproject.toml`; `openapi.yaml` repeats it,
 and a test holds it to that. A change to the routes that a caller of the

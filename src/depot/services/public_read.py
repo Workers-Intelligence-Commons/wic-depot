@@ -7,7 +7,7 @@ import psycopg
 from pyroaring import FrozenBitMap
 
 from ..domain import ids, pieces, quotes
-from ..domain.errors import Refused
+from ..domain.errors import NotFound, Refused
 from ..domain.status import LONG as LONG_CHARS
 from ..ports.segment_store import SegmentStore
 from ..repositories import catalog as catalog_repo
@@ -16,6 +16,7 @@ from ..repositories import database as db_repo
 from ..repositories import erasures as erasures_repo
 from ..repositories.lookups import get_about, kind_names, owner_names, parse_entity_id
 from ..repositories.segment_reader import ContentReader
+from .snapshot_freeze import SnapshotFreezeInProgress, _read_parquet_rows, read_frozen_manifest
 from .snapshots import get_snapshot, get_snapshot_sets, list_snapshots, resolve_texts_at_bound
 
 
@@ -81,33 +82,138 @@ def get_public_snapshot(conn: psycopg.Connection, snapshot_id: str) -> dict:
     return format_snapshot(get_snapshot(conn, snapshot_id))
 
 
-def _listing_cache_key(snapshot_id: str) -> str:
-    return f"caches/listings/{snapshot_id}.json"
+def _entries_for_item(
+    *,
+    owner_name: str,
+    num: int,
+    tid: str,
+    revision: int,
+    kind: str,
+    tags: list[str],
+    content_length: int,
+    content_bytes: int,
+) -> tuple[list[dict], int, int]:
+    if kind == "plain" and content_length > LONG_CHARS:
+        count = pieces.count(content_length)
+        out: list[dict] = []
+        for p_idx in range(count):
+            p_name = pieces.name(tid, p_idx)
+            ek = ids.export_key(p_name)
+            share = content_bytes // count + (1 if p_idx < content_bytes % count else 0)
+            out.append(
+                {
+                    "key": str(ek),
+                    "owner": owner_name,
+                    "number": num,
+                    "id": tid,
+                    "piece": p_idx,
+                    "name": p_name,
+                    "revision": revision,
+                    "kind": kind,
+                    "tags": tags,
+                    "bytes": share,
+                }
+            )
+        return out, 1, count
+    ek = ids.export_key(tid)
+    return (
+        [
+            {
+                "key": str(ek),
+                "owner": owner_name,
+                "number": num,
+                "id": tid,
+                "piece": None,
+                "name": tid,
+                "revision": revision,
+                "kind": kind,
+                "tags": tags,
+                "bytes": content_bytes,
+            }
+        ],
+        0,
+        0,
+    )
 
 
-def load_snapshot_entries(
+def _iter_snapshot_listing_entries(
     conn: psycopg.Connection,
     store: SegmentStore,
     snapshot_id: str,
-) -> tuple[list[dict], int, int]:
-    """Load or build export_key-sorted listing entries cached in SegmentStore.
+    *,
+    min_export_key: int | None = None,
+):
+    """Yield export_key-ordered listing entries from frozen Parquet shards or PostgreSQL.
 
-    Always filters out texts removed whole by admitted erasures after loading.
+    Never writes monolithic caches/listings JSON blobs to SegmentStore so erased metadata
+    and stale partial-cut sizes can never linger on disk.
     """
-    cache_key = _listing_cache_key(snapshot_id)
-    if store.exists(cache_key):
-        cached = json.loads(store.read_range(cache_key, 0, store.size(cache_key)).decode("utf-8"))
-        entries = cached["entries"]
-        long_texts = int(cached["long_texts"])
-        total_pieces = int(cached["total_pieces"])
-    else:
-        sets = get_snapshot_sets(conn, snapshot_id)
-        o_id_by_name = {v: k for k, v in owner_names(conn).items()}
-        entries = []
-        long_texts = 0
-        total_pieces = 0
-        seen: set[tuple[str, int]] = set()
+    removed_ids = erasures_repo.list_admitted_removed_ids(conn)
 
+    frozen_manifest = None
+    try:
+        frozen_manifest = read_frozen_manifest(conn, store, snapshot_id)
+    except (NotFound, SnapshotFreezeInProgress):
+        frozen_manifest = None
+
+    if frozen_manifest is not None:
+        # Pieces of long plain texts have their own export_key, which may differ from the
+        # parent text's export_key, so only skip whole shards when min_export_key is absent
+        # or collect & sort when a shard boundary is reached.
+        if min_export_key is None:
+            piece_entries: list[dict] = []
+            for sh in frozen_manifest["shards"]:
+                rows = _read_parquet_rows(store, sh["object_key"], int(sh["byte_size"]))
+                for r in rows:
+                    tid = r["id"]
+                    if tid in removed_ids:
+                        continue
+                    built, is_long, p_cnt = _entries_for_item(
+                        owner_name=r["owner"],
+                        num=int(r["text_num"]),
+                        tid=tid,
+                        revision=int(r["revision"]),
+                        kind=r["kind"],
+                        tags=list(r["tags"]),
+                        content_length=int(r["content_length"]),
+                        content_bytes=int(r["content_bytes"]),
+                    )
+                    if is_long:
+                        piece_entries.extend(built)
+                    else:
+                        yield built[0], is_long, p_cnt
+            if piece_entries:
+                piece_entries.sort(
+                    key=lambda e: (int(e["key"]), e["owner"].encode(), e["number"], -1 if e["piece"] is None else e["piece"])
+                )
+                for e in piece_entries:
+                    yield e, 0, 0
+            return
+
+    sets = get_snapshot_sets(conn, snapshot_id)
+    o_id_by_name = {v: k for k, v in owner_names(conn).items()}
+    entries: list[dict] = []
+    seen: set[tuple[str, int]] = set()
+
+    if frozen_manifest is not None:
+        for sh in frozen_manifest["shards"]:
+            rows = _read_parquet_rows(store, sh["object_key"], int(sh["byte_size"]))
+            for r in rows:
+                tid = r["id"]
+                if tid in removed_ids:
+                    continue
+                built, _, _ = _entries_for_item(
+                    owner_name=r["owner"],
+                    num=int(r["text_num"]),
+                    tid=tid,
+                    revision=int(r["revision"]),
+                    kind=r["kind"],
+                    tags=list(r["tags"]),
+                    content_length=int(r["content_length"]),
+                    content_bytes=int(r["content_bytes"]),
+                )
+                entries.extend(built)
+    else:
         for _part_no, owner_name, bound, bm in sets:
             owner_id = o_id_by_name[owner_name]
             nums = [int(n) for n in bm if (owner_name, int(n)) not in seen]
@@ -118,60 +224,45 @@ def load_snapshot_entries(
                 resolved = resolve_texts_at_bound(conn, owner_id, bound, batch)
                 for num in batch:
                     item = resolved.get(num)
-                    if item is None:
+                    if item is None or item["id"] in removed_ids:
                         continue
-                    tid = item["id"]
-                    if item["kind"] == "plain" and item["content_length"] > LONG_CHARS:
-                        count = pieces.count(item["content_length"])
-                        long_texts += 1
-                        total_pieces += count
-                        for p_idx in range(count):
-                            p_name = pieces.name(tid, p_idx)
-                            ek = ids.export_key(p_name)
-                            share = item["content_bytes"] // count + (1 if p_idx < item["content_bytes"] % count else 0)
-                            entries.append(
-                                {
-                                    "key": str(ek),
-                                    "owner": owner_name,
-                                    "number": num,
-                                    "id": tid,
-                                    "piece": p_idx,
-                                    "name": p_name,
-                                    "revision": item["revision"],
-                                    "kind": item["kind"],
-                                    "tags": item["tags"],
-                                    "bytes": share,
-                                }
-                            )
-                    else:
-                        ek = ids.export_key(tid)
-                        entries.append(
-                            {
-                                "key": str(ek),
-                                "owner": owner_name,
-                                "number": num,
-                                "id": tid,
-                                "piece": None,
-                                "name": tid,
-                                "revision": item["revision"],
-                                "kind": item["kind"],
-                                "tags": item["tags"],
-                                "bytes": item["content_bytes"],
-                            }
-                        )
+                    built, _, _ = _entries_for_item(
+                        owner_name=owner_name,
+                        num=num,
+                        tid=item["id"],
+                        revision=item["revision"],
+                        kind=item["kind"],
+                        tags=item["tags"],
+                        content_length=item["content_length"],
+                        content_bytes=item["content_bytes"],
+                    )
+                    entries.extend(built)
 
-        entries.sort(
-            key=lambda e: (int(e["key"]), e["owner"].encode(), e["number"], -1 if e["piece"] is None else e["piece"])
-        )
-        payload = json.dumps(
-            {"entries": entries, "long_texts": long_texts, "total_pieces": total_pieces}
-        ).encode("utf-8")
-        store.put(cache_key, payload)
+    entries.sort(
+        key=lambda e: (int(e["key"]), e["owner"].encode(), e["number"], -1 if e["piece"] is None else e["piece"])
+    )
+    for e in entries:
+        yield e, 0, 0
 
-    removed_ids = erasures_repo.list_admitted_removed_ids(conn)
-    if removed_ids:
-        entries = [e for e in entries if e["id"] not in removed_ids]
-    return entries, long_texts, total_pieces
+
+def load_snapshot_entries(
+    conn: psycopg.Connection,
+    store: SegmentStore,
+    snapshot_id: str,
+) -> tuple[list[dict], int, int]:
+    """Compute fresh export_key-sorted listing entries without storing a monolithic JSON cache."""
+    entries: list[dict] = []
+    long_seen: set[str] = set()
+    total_pieces = 0
+    for entry, _is_long, _p_cnt in _iter_snapshot_listing_entries(conn, store, snapshot_id):
+        entries.append(entry)
+        if entry["piece"] is not None:
+            total_pieces += 1
+            long_seen.add(entry["id"])
+    entries.sort(
+        key=lambda e: (int(e["key"]), e["owner"].encode(), e["number"], -1 if e["piece"] is None else e["piece"])
+    )
+    return entries, len(long_seen), total_pieces
 
 
 def _place_of(entry: dict) -> list:

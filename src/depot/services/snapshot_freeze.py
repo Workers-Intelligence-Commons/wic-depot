@@ -10,11 +10,15 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from ..domain import ids
-from ..domain.errors import NotFound
+from ..domain.errors import DepotError, NotFound
 from ..ports.segment_store import SegmentStore
 from ..repositories import snapshot_freeze as repo
 from ..repositories.lookups import owner_names
 from .snapshots import get_snapshot, get_snapshot_sets, resolve_texts_at_bound
+
+
+class SnapshotFreezeInProgress(DepotError):
+    """A snapshot is currently being frozen and cannot be read or rewritten yet."""
 
 ARCHIVE_FORMAT_VERSION = 1
 DEFAULT_SHARD_TARGET_BYTES = 5 << 20
@@ -81,85 +85,99 @@ def freeze_snapshot(
     with conn.transaction():
         repo.mark_frozen_building(conn, snap["pk"], snapshot_id, ARCHIVE_FORMAT_VERSION)
 
-    all_rows: list[dict] = []
-    referenced_licenses: set[str] = set()
-    referenced_notices: set[int] = set()
-
+    # Build a lightweight sorted key index and stream Parquet shards without holding all rows in RAM.
+    index: list[tuple[int, int, str, int, int]] = []
     for _part_no, owner_name, bound, bm in parts:
         owner_id = o_id_by_name[owner_name]
-        nums = [int(n) for n in bm]
-        for offset in range(0, len(nums), 5000):
-            batch = nums[offset : offset + 5000]
-            resolved = resolve_texts_at_bound(conn, owner_id, bound, batch)
-            cv_keys = [(owner_id, num, resolved[num]["content_version"]) for num in batch if num in resolved]
-            cv_map = repo.load_content_part_refs(conn, cv_keys)
-            for num in batch:
-                item = resolved.get(num)
-                if item is None:
-                    continue
-                refs, c_len, c_bytes = cv_map.get(
-                    (owner_id, num, item["content_version"]),
-                    ([], item["content_length"], item["content_bytes"]),
-                )
-                referenced_licenses.update(item["licenses"])
-                if item["notice_id"] is not None:
-                    referenced_notices.add(int(item["notice_id"]))
-                all_rows.append(
-                    {
-                        "export_key": ids.export_key(item["id"]),
-                        "id": item["id"],
-                        "owner": item["owner"],
-                        "text_num": int(item["text_num"]),
-                        "revision": int(item["revision"]),
-                        "change_id": int(item["change_id"]),
-                        "kind": item["kind"],
-                        "content_version": int(item["content_version"]),
-                        "content_length": c_len,
-                        "content_bytes": c_bytes,
-                        "title": item["title"],
-                        "authors": json.dumps(item["authors"]) if item["authors"] is not None else None,
-                        "address": item["address"],
-                        "tags": list(item["tags"]),
-                        "licenses": list(item["licenses"]),
-                        "notice_id": item["notice_id"],
-                        "part_refs": refs,
-                    }
-                )
+        for n in bm:
+            num = int(n)
+            tid = ids.make(owner_name, num)
+            index.append((ids.export_key(tid), owner_id, owner_name, int(bound), num))
+    index.sort(key=lambda item: (item[0], item[2].encode(), item[4]))
 
-    all_rows.sort(key=lambda r: (r["export_key"], r["owner"].encode(), r["text_num"]))
-    licenses_payload = repo.fetch_licenses_payload(conn, sorted(referenced_licenses))
-    notices_payload = repo.fetch_notices_payload(conn, sorted(referenced_notices))
-
-    shard_batches: list[list[dict]] = []
-    current: list[dict] = []
-    est_bytes = 0
-    for row in all_rows:
-        row_est = 200 + len(row["title"] or "") + len(row["part_refs"]) * 80
-        if current and (len(current) >= max_rows_per_shard or est_bytes + row_est > shard_target_bytes):
-            shard_batches.append(current)
-            current = []
-            est_bytes = 0
-        current.append(row)
-        est_bytes += row_est
-    if current:
-        shard_batches.append(current)
-
+    referenced_licenses: set[str] = set()
+    referenced_notices: set[int] = set()
     uploaded_shards: list[dict] = []
-    for idx, batch in enumerate(shard_batches):
-        pq_bytes = _write_parquet_bytes(batch)
+    current_shard: list[dict] = []
+    est_bytes = 0
+    total_rows = 0
+
+    def _flush_shard() -> None:
+        nonlocal current_shard, est_bytes
+        if not current_shard:
+            return
+        idx = len(uploaded_shards)
+        pq_bytes = _write_parquet_bytes(current_shard)
         shard_key = f"archives/{snapshot_id}/shard-{idx:06d}-{uuid.uuid4().hex[:12]}.parquet"
         stored = store.put(shard_key, pq_bytes)
         uploaded_shards.append(
             {
                 "index": idx,
                 "object_key": stored.key,
-                "min_export_key": int(batch[0]["export_key"]),
-                "max_export_key": int(batch[-1]["export_key"]),
-                "row_count": len(batch),
+                "min_export_key": int(current_shard[0]["export_key"]),
+                "max_export_key": int(current_shard[-1]["export_key"]),
+                "row_count": len(current_shard),
                 "byte_size": stored.byte_size,
                 "sha256": stored.sha256.hex(),
             }
         )
+        current_shard = []
+        est_bytes = 0
+
+    for offset in range(0, len(index), 5000):
+        slice_items = index[offset : offset + 5000]
+        grouped: dict[tuple[int, int], list[int]] = {}
+        for _ek, oid, _oname, bound, num in slice_items:
+            grouped.setdefault((oid, bound), []).append(num)
+        resolved_by_group: dict[tuple[int, int], dict[int, dict]] = {}
+        cv_map: dict[tuple[int, int, int], tuple[list[dict], int, int]] = {}
+        for (oid, bound), nums in grouped.items():
+            resolved = resolve_texts_at_bound(conn, oid, bound, nums)
+            resolved_by_group[(oid, bound)] = resolved
+            cv_keys = [(oid, num, resolved[num]["content_version"]) for num in nums if num in resolved]
+            cv_map.update(repo.load_content_part_refs(conn, cv_keys))
+
+        for ek, oid, _oname, bound, num in slice_items:
+            item = resolved_by_group[(oid, bound)].get(num)
+            if item is None:
+                continue
+            refs, c_len, c_bytes = cv_map.get(
+                (oid, num, item["content_version"]),
+                ([], item["content_length"], item["content_bytes"]),
+            )
+            referenced_licenses.update(item["licenses"])
+            if item["notice_id"] is not None:
+                referenced_notices.add(int(item["notice_id"]))
+            row = {
+                "export_key": ek,
+                "id": item["id"],
+                "owner": item["owner"],
+                "text_num": int(item["text_num"]),
+                "revision": int(item["revision"]),
+                "change_id": int(item["change_id"]),
+                "kind": item["kind"],
+                "content_version": int(item["content_version"]),
+                "content_length": c_len,
+                "content_bytes": c_bytes,
+                "title": item["title"],
+                "authors": json.dumps(item["authors"]) if item["authors"] is not None else None,
+                "address": item["address"],
+                "tags": list(item["tags"]),
+                "licenses": list(item["licenses"]),
+                "notice_id": item["notice_id"],
+                "part_refs": refs,
+            }
+            row_est = 200 + len(row["title"] or "") + len(row["part_refs"]) * 80
+            if current_shard and (len(current_shard) >= max_rows_per_shard or est_bytes + row_est > shard_target_bytes):
+                _flush_shard()
+            current_shard.append(row)
+            est_bytes += row_est
+            total_rows += 1
+
+    _flush_shard()
+
+    licenses_payload = repo.fetch_licenses_payload(conn, sorted(referenced_licenses))
+    notices_payload = repo.fetch_notices_payload(conn, sorted(referenced_notices))
 
     manifest = {
         "format_version": ARCHIVE_FORMAT_VERSION,
@@ -169,7 +187,7 @@ def freeze_snapshot(
         "at_change_id": snap["at_change_id"],
         "made_at": snap["made_at"],
         "summary": snap["summary"],
-        "row_count": len(all_rows),
+        "row_count": total_rows,
         "shards": uploaded_shards,
         "licenses": licenses_payload,
         "notices": notices_payload,
@@ -191,15 +209,21 @@ def freeze_snapshot(
     for old_key in old_keys:
         store.delete(old_key)
 
+    if repo.has_pending_erasure_tasks_for_snapshot(conn, snapshot_id):
+        rewrite_frozen_snapshot_for_erasure(conn, store, snapshot_id, 0)
+        return read_frozen_manifest(conn, store, snapshot_id)
+
     return {**manifest, "manifest_key": stored_manifest.key}
 
 
 def read_frozen_manifest(conn: psycopg.Connection, store: SegmentStore, snapshot_id: str) -> dict:
     snap = get_snapshot(conn, snapshot_id)
-    found = repo.fetch_frozen_manifest_ref(conn, snap["pk"])
+    found = repo.fetch_frozen_snapshot_state(conn, snap["pk"])
     if found is None:
         raise NotFound(f"snapshot {snapshot_id} is not frozen")
-    manifest_key, expected_sha = found
+    manifest_key, expected_sha, state = found
+    if state != "ready":
+        raise SnapshotFreezeInProgress(f"snapshot {snapshot_id} freeze is in progress")
     raw = store.read_range(manifest_key, 0, store.size(manifest_key))
     if hashlib.sha256(raw).digest() != expected_sha:
         raise ValueError(f"frozen manifest SHA-256 mismatch for {snapshot_id}")

@@ -19,6 +19,10 @@ def open_listen_connection(dsn: str, channel: str) -> psycopg.Connection:
     return conn
 
 
+def set_repeatable_read_readonly(conn: psycopg.Connection) -> None:
+    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY", prepare=False)
+
+
 def fetch_segment_metadata(conn: psycopg.Connection, segment_id: int) -> tuple | None:
     return conn.execute(
         """
@@ -28,6 +32,51 @@ def fetch_segment_metadata(conn: psycopg.Connection, segment_id: int) -> tuple |
         """,
         (segment_id,),
     ).fetchone()
+
+
+def lock_segment_for_update(conn: psycopg.Connection, segment_id: int) -> tuple | None:
+    return conn.execute(
+        """
+        SELECT object_key, level, dedicated, state
+        FROM segments
+        WHERE id = %s
+        FOR UPDATE
+        """,
+        (segment_id,),
+    ).fetchone()
+
+
+def fetch_pending_segment_task_ids_for_segment(conn: psycopg.Connection, segment_id: int) -> list[int]:
+    rows = conn.execute(
+        """
+        SELECT id
+        FROM erasure_segment_tasks
+        WHERE segment_id = %s AND state = 'pending'
+        ORDER BY id
+        """,
+        (segment_id,),
+    ).fetchall()
+    return [int(r[0]) for r in rows]
+
+
+def count_matching_locations(
+    conn: psycopg.Connection,
+    segment_id: int,
+    entries: list[tuple[int, int, bytes, int, int]],
+) -> int:
+    if not entries:
+        return 0
+    row = conn.execute(
+        """
+        SELECT count(*)
+        FROM unnest(%s::SMALLINT[], %s::BIGINT[], %s::BYTEA[]) AS q(owner_id, text_num, sha256)
+        JOIN content_locations cl
+          ON cl.owner_id = q.owner_id AND cl.text_num = q.text_num AND cl.sha256 = q.sha256
+        WHERE cl.storage = 'segment' AND cl.segment_id = %s
+        """,
+        ([e[0] for e in entries], [e[1] for e in entries], [e[2] for e in entries], segment_id),
+    ).fetchone()
+    return int(row[0]) if row else 0
 
 
 def fetch_surviving_locations(conn: psycopg.Connection, segment_id: int) -> list[tuple]:
@@ -47,6 +96,34 @@ def mark_segment_obsolete(conn: psycopg.Connection, segment_id: int) -> None:
         "UPDATE segments SET state = 'obsolete' WHERE id = %s AND state = 'active'",
         (segment_id,),
     )
+
+
+def mark_segment_deleted_for_tasks(
+    conn: psycopg.Connection,
+    segment_id: int,
+    captured_task_ids: list[int],
+    *,
+    redirect_segment_id: int | None = None,
+) -> None:
+    conn.execute("UPDATE segments SET state = 'deleted' WHERE id = %s", (segment_id,))
+    if captured_task_ids:
+        conn.execute(
+            """
+            UPDATE erasure_segment_tasks
+            SET state = 'done', done_at = now()
+            WHERE id = ANY(%s) AND state = 'pending'
+            """,
+            (captured_task_ids,),
+        )
+    if redirect_segment_id is not None:
+        conn.execute(
+            """
+            UPDATE erasure_segment_tasks
+            SET segment_id = %s
+            WHERE segment_id = %s AND state = 'pending'
+            """,
+            (redirect_segment_id, segment_id),
+        )
 
 
 def mark_segment_deleted_and_tasks_done(conn: psycopg.Connection, segment_id: int) -> None:

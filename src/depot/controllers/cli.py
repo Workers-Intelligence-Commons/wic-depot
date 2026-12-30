@@ -6,7 +6,7 @@ import sys
 
 from depot.domain.errors import DepotError
 from depot.services.accounts import lookup_account_contacts, lookup_decision_contacts_by_id
-from depot.services.admin import initialize_depot, migrate_database
+from depot.services.admin import initialize_depot, migrate_database, prune_history_partitions
 from depot.services.follow_sync import pull_from_upstream
 from depot.services.jobs import list_jobs, request_cancel
 from depot.services.snapshot_freeze import freeze_snapshot
@@ -31,16 +31,36 @@ def cmd_init(args) -> int:
     pool = _db_pool(cfg)
     try:
         with pool.connection() as conn:
-            initialize_depot(
+            result = initialize_depot(
                 conn,
                 name=args.name,
                 maintainer=args.maintainer,
                 takedown_contact=args.takedown_contact,
                 upstream_url=args.upstream,
+                if_not_exists=args.if_not_exists,
             )
     finally:
         pool.close()
-    print(f"initialized depot {args.name!r}")
+    if result is None:
+        print("depot already initialized")
+    else:
+        print(f"initialized depot {args.name!r}")
+    return 0
+
+
+def cmd_maintenance_prune_history(args) -> int:
+    cfg = _config()
+    pool = _db_pool(cfg)
+    try:
+        with pool.connection() as conn:
+            dropped = prune_history_partitions(
+                conn,
+                keep_recent_snapshots=args.keep_recent_snapshots,
+                min_keep_change_id=args.min_keep_change_id,
+            )
+    finally:
+        pool.close()
+    print(json.dumps({"dropped": dropped}))
     return 0
 
 
@@ -213,6 +233,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--maintainer", required=True)
     p_init.add_argument("--takedown-contact", required=True)
     p_init.add_argument("--upstream")
+    p_init.add_argument("--if-not-exists", action="store_true")
     p_init.set_defaults(func=cmd_init)
 
     p_mig = sub.add_parser("migrate", help="apply pending SQL migrations")
@@ -266,6 +287,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull = sub.add_parser("pull", help="pull sealed changes from an upstream depot over HTTP")
     p_pull.add_argument("upstream_url")
     p_pull.set_defaults(func=cmd_pull)
+
+    p_maint = sub.add_parser("maintenance", help="run administrative maintenance commands")
+    maint_sub = p_maint.add_subparsers(dest="action", required=True)
+    p_ph = maint_sub.add_parser("prune-history", help="drop old history partitions covered by ready frozen snapshots")
+    p_ph.add_argument("--keep-recent-snapshots", type=int, default=2)
+    p_ph.add_argument("--min-keep-change-id", type=int)
+    p_ph.set_defaults(func=cmd_maintenance_prune_history)
 
     return parser
 

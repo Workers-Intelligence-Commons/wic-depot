@@ -4,7 +4,11 @@ import base64
 import json
 
 import psycopg
+from pyroaring import FrozenBitMap
 
+from ..domain import ids
+from ..domain.status import status_to_str
+from .counts import CountDelta
 from .lookups import ensure_owner, ensure_score_name, ensure_tag, next_id
 
 
@@ -149,25 +153,41 @@ def remove_text_for_follower_erasure(
     cur: psycopg.Cursor,
     rem_oid: int,
     rem_num: int,
-) -> tuple[int, set[int], set[int], set[str]]:
+) -> tuple[int, set[int], set[int], set[str], list[CountDelta]]:
     """Delete one fully erased text on a follower.
 
-    Returns (texts_deleted, candidate_notices, affected_segments, repack_tables).
+    Returns (texts_deleted, candidate_notices, affected_segments, repack_tables, deltas).
     """
     cand_notices: set[int] = set()
     aff_segs: set[int] = set()
     repack_tbls: set[str] = set()
+    deltas: list[CountDelta] = []
 
-    for (nid,) in cur.execute(
-        "SELECT notice_id FROM texts_current WHERE owner_id = %s AND text_num = %s AND notice_id IS NOT NULL",
+    k_names = {int(i): n for i, n in cur.execute("SELECT id, name FROM kinds").fetchall()}
+    tag_names = {int(i): n for i, n in cur.execute("SELECT id, name FROM tags").fetchall()}
+    lic_codes = {int(i): c for i, c in cur.execute("SELECT id, code FROM licenses").fetchall()}
+    score_names = {int(i): n for i, n in cur.execute("SELECT id, name FROM score_names").fetchall()}
+
+    prev_cur = cur.execute(
+        """
+        SELECT status, kind_id, content_length, content_bytes, tags, licenses, notice_id
+        FROM texts_current
+        WHERE owner_id = %s AND text_num = %s
+        """,
         (rem_oid, rem_num),
-    ).fetchall():
-        cand_notices.add(int(nid))
+    ).fetchone()
+    if prev_cur is not None and prev_cur[6] is not None:
+        cand_notices.add(int(prev_cur[6]))
     for (nid,) in cur.execute(
         "SELECT DISTINCT notice_id FROM texts_history WHERE owner_id = %s AND text_num = %s AND notice_id IS NOT NULL",
         (rem_oid, rem_num),
     ).fetchall():
         cand_notices.add(int(nid))
+
+    old_score_rows = cur.execute(
+        "SELECT score_id FROM text_scores WHERE owner_id = %s AND text_num = %s",
+        (rem_oid, rem_num),
+    ).fetchall()
 
     locs = cur.execute(
         "SELECT storage, segment_id, staging_id FROM content_locations WHERE owner_id = %s AND text_num = %s",
@@ -200,9 +220,22 @@ def remove_text_for_follower_erasure(
     deleted = int(
         cur.execute("DELETE FROM texts_current WHERE owner_id = %s AND text_num = %s", (rem_oid, rem_num)).rowcount or 0
     )
-    if deleted:
+    if deleted and prev_cur is not None:
         repack_tbls.add("texts_current")
-    return deleted, cand_notices, aff_segs, repack_tbls
+        c_status, c_kind, c_len, c_bytes, c_tags, c_lics, _c_notice = prev_cur
+        cl, cb = int(c_len), int(c_bytes)
+        deltas.append(CountDelta("texts", "", -1, -cl, -cb))
+        deltas.append(CountDelta("status", status_to_str(int(c_status)), -1, -cl, -cb))
+        deltas.append(CountDelta("kind", k_names[int(c_kind)], -1, -cl, -cb))
+        for tid in c_tags:
+            deltas.append(CountDelta("tag", tag_names[int(tid)], -1, -cl, -cb))
+        for lid in c_lics:
+            deltas.append(CountDelta("license", lic_codes[int(lid)], -1, -cl, -cb))
+    for (sid,) in old_score_rows:
+        sname = score_names.get(int(sid))
+        if sname is not None:
+            deltas.append(CountDelta("score", sname, -1, 0, 0))
+    return deleted, cand_notices, aff_segs, repack_tbls, deltas
 
 
 def set_erasure_state(cur: psycopg.Cursor, erasure_pk: int, state: str, *, completed: bool = False) -> None:
@@ -215,8 +248,14 @@ def set_erasure_state(cur: psycopg.Cursor, erasure_pk: int, state: str, *, compl
         cur.execute("UPDATE erasures SET physical_state = %s WHERE id = %s", (state, erasure_pk))
 
 
-def upsert_decision_and_targets(cur: psycopg.Cursor, dec: dict, local_aid: int, pull_change_id: int) -> None:
+def upsert_decision_and_targets(
+    cur: psycopg.Cursor,
+    dec: dict,
+    local_aid: int,
+    pull_change_id: int,
+) -> list[CountDelta]:
     d_oid = ensure_owner(cur, dec["owner"])
+    d_num = int(dec["decision_num"])
     d_row = cur.execute(
         """
         INSERT INTO decisions (owner_id, decision_num, change_id, account_id, status, made_at, reason)
@@ -228,7 +267,7 @@ def upsert_decision_and_targets(cur: psycopg.Cursor, dec: dict, local_aid: int, 
         """,
         (
             d_oid,
-            int(dec["decision_num"]),
+            d_num,
             pull_change_id,
             local_aid,
             int(dec["status"]),
@@ -237,8 +276,17 @@ def upsert_decision_and_targets(cur: psycopg.Cursor, dec: dict, local_aid: int, 
         ),
     ).fetchone()
     d_pk = int(d_row[0])
+    dec_id_str = ids.make(dec["owner"], d_num)
+    deltas: list[CountDelta] = []
     for dt in dec.get("targets", []):
         t_oid = ensure_owner(cur, dt["owner"])
+        raw_bm = base64.b64decode(dt["bitmap_b64"])
+        new_count = int(dt["text_count"])
+        prev_row = cur.execute(
+            "SELECT text_count FROM decision_targets WHERE decision_id = %s AND owner_id = %s",
+            (d_pk, t_oid),
+        ).fetchone()
+        prev_count = 0 if prev_row is None else int(prev_row[0])
         cur.execute(
             """
             INSERT INTO decision_targets (decision_id, owner_id, bitmap, text_count)
@@ -247,8 +295,22 @@ def upsert_decision_and_targets(cur: psycopg.Cursor, dec: dict, local_aid: int, 
                 bitmap = EXCLUDED.bitmap,
                 text_count = EXCLUDED.text_count
             """,
-            (d_pk, t_oid, base64.b64decode(dt["bitmap_b64"]), int(dt["text_count"])),
+            (d_pk, t_oid, raw_bm, new_count),
         )
+        if new_count != prev_count:
+            deltas.append(CountDelta("decision", dec_id_str, new_count - prev_count, 0, 0))
+        nums = [int(n) for n in FrozenBitMap.deserialize(raw_bm)]
+        if nums:
+            cur.execute(
+                """
+                UPDATE texts_current
+                SET decision_ids = array_append(decision_ids, %s)
+                WHERE owner_id = %s AND text_num = ANY(%s)
+                  AND NOT (%s = ANY(decision_ids))
+                """,
+                (d_pk, t_oid, nums, d_pk),
+            )
+    return deltas
 
 
 def upsert_content_version_and_find_stale(
@@ -313,23 +375,16 @@ def insert_post_cut_erasure_tasks(
     cur: psycopg.Cursor,
     local_owner_id: int,
     pull_change_id: int,
-    stale_segments: list[int],
 ) -> int:
-    """Allocate erasure_num via id_counters and queue pending segment rewrite tasks."""
+    """Allocate erasure_num and admitted_seq for follower post-cut physical cleanup."""
     cut_erasure_num = next_id(cur, "erasures")
     cut_er_row = cur.execute(
-        "INSERT INTO erasures (owner_id, erasure_num, change_id, status, physical_state, reason, needles) "
-        "VALUES (%s, %s, %s, 1, 'pending', 'follower post-cut segment cleanup', '[]'::JSONB) "
+        "INSERT INTO erasures (owner_id, erasure_num, change_id, status, physical_state, admitted_seq, reason, needles, decided_at) "
+        "VALUES (%s, %s, %s, 1, 'pending', nextval('erasures_admitted_seq'), 'follower post-cut segment cleanup', '[]'::JSONB, now()) "
         "RETURNING id",
         (local_owner_id, cut_erasure_num, pull_change_id),
     ).fetchone()
-    cut_er_pk = int(cut_er_row[0])
-    for seg_id in stale_segments:
-        cur.execute(
-            "INSERT INTO erasure_segment_tasks (erasure_id, segment_id, state) VALUES (%s, %s, 'pending') ON CONFLICT DO NOTHING",
-            (cut_er_pk, seg_id),
-        )
-    return cut_er_pk
+    return int(cut_er_row[0])
 
 
 def upsert_text_state(
@@ -340,12 +395,40 @@ def upsert_text_state(
     lic_id_by_code: dict[str, int],
     kind_id_by_name: dict[str, int],
     notice_pk_by_upstream_id: dict[int, int],
-) -> None:
+) -> list[CountDelta]:
     t_oid = ensure_owner(cur, t["owner"])
     t_num = int(t["text_num"])
     tag_ids = sorted({ensure_tag(cur, tn) for tn in t["tags"]})
     lic_ids = sorted({lic_id_by_code[lc] for lc in t["licenses"]})
+    new_status = int(t["status"])
+    new_kind_id = kind_id_by_name[t["kind"]]
+    new_len = int(t["content_length"])
+    new_bytes = int(t["content_bytes"])
     local_notice_id = None if t["notice_id"] is None else notice_pk_by_upstream_id.get(int(t["notice_id"]))
+
+    deltas: list[CountDelta] = []
+    prev_row = cur.execute(
+        """
+        SELECT status, kind_id, content_length, content_bytes, tags, licenses
+        FROM texts_current
+        WHERE owner_id = %s AND text_num = %s
+        """,
+        (t_oid, t_num),
+    ).fetchone()
+    if prev_row is not None:
+        k_names = {v: k for k, v in kind_id_by_name.items()}
+        l_codes = {v: k for k, v in lic_id_by_code.items()}
+        t_names = {int(i): n for i, n in cur.execute("SELECT id, name FROM tags").fetchall()}
+        old_status, old_kind_id, old_len, old_bytes, old_tags, old_lics = prev_row
+        ol, ob = int(old_len), int(old_bytes)
+        deltas.append(CountDelta("texts", "", -1, -ol, -ob))
+        deltas.append(CountDelta("status", status_to_str(int(old_status)), -1, -ol, -ob))
+        deltas.append(CountDelta("kind", k_names[int(old_kind_id)], -1, -ol, -ob))
+        for tid in old_tags:
+            deltas.append(CountDelta("tag", t_names[int(tid)], -1, -ol, -ob))
+        for lid in old_lics:
+            deltas.append(CountDelta("license", l_codes[int(lid)], -1, -ol, -ob))
+
     cur.execute(
         """
         INSERT INTO texts_current (
@@ -374,11 +457,11 @@ def upsert_text_state(
             t_num,
             int(t["revision"]),
             pull_change_id,
-            int(t["status"]),
-            kind_id_by_name[t["kind"]],
+            new_status,
+            new_kind_id,
             int(t["content_version"]),
-            int(t["content_length"]),
-            int(t["content_bytes"]),
+            new_len,
+            new_bytes,
             tag_ids,
             lic_ids,
             local_notice_id,
@@ -387,6 +470,15 @@ def upsert_text_state(
             t["address"],
         ),
     )
+
+    deltas.append(CountDelta("texts", "", 1, new_len, new_bytes))
+    deltas.append(CountDelta("status", status_to_str(new_status), 1, new_len, new_bytes))
+    deltas.append(CountDelta("kind", t["kind"], 1, new_len, new_bytes))
+    for tn in sorted(set(t["tags"])):
+        deltas.append(CountDelta("tag", tn, 1, new_len, new_bytes))
+    for lc in sorted(set(t["licenses"])):
+        deltas.append(CountDelta("license", lc, 1, new_len, new_bytes))
+
     if t["title"] is None:
         cur.execute("DELETE FROM text_titles WHERE owner_id = %s AND text_num = %s", (t_oid, t_num))
     else:
@@ -407,9 +499,21 @@ def upsert_text_state(
             """,
             [(t_oid, t_num, tid, pull_change_id) for tid in tag_ids],
         )
+
+    old_scores = {
+        int(sid)
+        for (sid,) in cur.execute(
+            "SELECT score_id FROM text_scores WHERE owner_id = %s AND text_num = %s",
+            (t_oid, t_num),
+        ).fetchall()
+    }
+    score_name_by_id = {int(i): n for i, n in cur.execute("SELECT id, name FROM score_names").fetchall()}
     cur.execute("DELETE FROM text_scores WHERE owner_id = %s AND text_num = %s", (t_oid, t_num))
+    new_score_ids: set[int] = set()
     for sc in t.get("scores", []):
         sid = ensure_score_name(cur, sc["name"])
+        score_name_by_id[sid] = sc["name"]
+        new_score_ids.add(sid)
         cur.execute(
             """
             INSERT INTO text_scores (score_id, owner_id, text_num, value, content_version)
@@ -417,6 +521,12 @@ def upsert_text_state(
             """,
             (sid, t_oid, t_num, float(sc["value"]), int(sc["content_version"])),
         )
+    for sid in old_scores - new_score_ids:
+        if sid in score_name_by_id:
+            deltas.append(CountDelta("score", score_name_by_id[sid], -1, 0, 0))
+    for sid in new_score_ids - old_scores:
+        deltas.append(CountDelta("score", score_name_by_id[sid], 1, 0, 0))
+    return deltas
 
 
 def upsert_snapshot_with_sets(cur: psycopg.Cursor, snap: dict, pull_change_id: int) -> None:

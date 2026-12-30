@@ -257,8 +257,62 @@ def test_v1_openapi_conformance_dos_limits_and_auth_privacy(pg_dsn, pg_pool, seg
         # Zstd response compression check when Accept-Encoding includes zstd.
         z_r = client.post("/v1/licenses", json={"ids": ["CC0-1.0"]}, headers={"Accept-Encoding": "zstd"})
         assert z_r.status_code == 200
-        # TestClient transparently decompresses zstd or leaves payload readable; check valid JSON.
+
+        # Regression for L1 #2: listing reflects partial cuts & omits erased texts, with ZERO caches/listings files.
+        assert segment_store.list_keys("caches/listings/") == []
+        listing_after = client.post(f"/v1/snapshots/{snap['id']}/listing", json={"limit": 10}).json()["entries"]
+        t1_entry = next(e for e in listing_after if e["id"] == t1)
+        assert t1_entry["bytes"] == len(b"  alpha passage.")
+        assert all(e["id"] != t2 for e in listing_after)
+
+        # Regression for L2 #6: historical /v1/credits returns tags from that revision, not current tags.
+        with pg_pool.connection() as hist_conn:
+            from depot.services.catalog import retag_texts, show_text
+
+            retag_texts(hist_conn, acct_id, [t1], add_tags=["later-tag"])
+            cur_rev = show_text(hist_conn, rt.reader, t1)["revision"]
+        hist_cred = client.post("/v1/credits", json={"asked": [{"id": t1, "revision": 1}]}).json()[0]
+        cur_cred = client.post("/v1/credits", json={"asked": [{"id": t1, "revision": cur_rev}]}).json()[0]
+        assert "later-tag" not in hist_cred["tags"]
+        assert "later-tag" in cur_cred["tags"]
+
+        # Regression for L2 #1: POST /api/snapshots/{id}/freeze returns 202 and enqueues worker job.
+        otp_email = "freeze-user@example.test"
+        assert client.post("/api/auth/otp/start", json={"email": otp_email}).status_code == 200
+        otp_code = sent_codes[-1][1]
+        assert client.post("/api/auth/otp/verify", json={"email": otp_email, "code": otp_code}).status_code == 200
+        freeze_r = client.post(f"/api/snapshots/{snap['id']}/freeze")
+        assert freeze_r.status_code == 202
+        assert freeze_r.json()["kind"] == "snapshot_freeze"
+        assert freeze_r.json()["state"] == "queued"
+
+        from depot.worker import run_worker_once
+
+        while run_worker_once(rt):
+            pass
+        done_job = client.get(f"/api/jobs/{freeze_r.json()['id']}").json()
+        assert done_job["state"] == "done"
+
+        # Listing still works seamlessly from frozen Parquet shards with ZERO caches/listings files.
+        frozen_listing = client.post(f"/v1/snapshots/{snap['id']}/listing", json={"limit": 10}).json()["entries"]
+        assert {e["id"] for e in frozen_listing} == {t1, c1}
+        assert segment_store.list_keys("caches/listings/") == []
+
+        # Regression for L2 #3: streaming chunked upload exceeding DEPOT_REQUEST_BYTES returns 413.
+        def _big_chunks():
+            for _ in range(10):
+                yield b"a" * (10 * 1024)
+
+        chunk_r = client.post(
+            "/v1/licenses",
+            content=_big_chunks(),
+            headers={"Content-Type": "application/json"},
+        )
+        assert chunk_r.status_code == 413
+        assert chunk_r.json()["code"] == "too_large"
         assert z_r.json()[0]["id"] == "CC0-1.0"
+        client.post("/api/auth/logout")
+        sent_codes.clear()
 
         # 4. Auth privacy check: Email OTP login, HttpOnly cookie, zero contact leak in any API response.
         assert client.post("/api/auth/otp/start", json={"email": "alice@example.org"}).status_code == 200

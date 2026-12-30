@@ -2,9 +2,11 @@
 
 import asyncio
 import json
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import psycopg
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse
@@ -44,44 +46,64 @@ def create_app(
 
     app = FastAPI(title="wic-depot", version=SERVICE_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None)
     app.state.runtime = runtime
+    inflight_lock = threading.Lock()
+    inflight_count = 0
 
     @app.middleware("http")
     async def security_and_dos_limits(request: Request, call_next):
+        nonlocal inflight_count
         if not host_allowed(request, runtime.config.allowed_hosts):
             return problem_response("misdirected", f"unexpected Host header {request.headers.get('host')!r}")
 
-        content_length = request.headers.get("content-length")
-        if content_length is not None:
-            try:
-                if int(content_length) > runtime.config.request_bytes:
-                    return problem_response("too_large", "request body exceeds maximum allowed size")
-            except ValueError:
-                return problem_response("invalid", "invalid Content-Length header")
-
-        if request.method in ("POST", "PUT", "PATCH"):
-            raw = await request.body()
-            if len(raw) > runtime.config.request_bytes:
-                return problem_response("too_large", "request body exceeds maximum allowed size")
-            ctype = (request.headers.get("content-type") or "").lower()
-            if raw and "application/json" not in ctype:
-                return problem_response("unsupported_media_type", "request body must be application/json")
-            if raw:
-                try:
-                    parsed = json.loads(raw)
-                except RecursionError:
-                    return problem_response("too_large", "JSON body nesting exceeds allowed depth")
-                except ValueError:
-                    return problem_response("invalid", "request body is not valid JSON")
-                if count_json_values(parsed, runtime.config.max_json_values) > runtime.config.max_json_values:
-                    return problem_response("too_large", "JSON body contains too many values")
+        with inflight_lock:
+            if inflight_count >= runtime.config.max_concurrent_requests:
+                return problem_response("unavailable", "too many concurrent requests")
+            inflight_count += 1
 
         try:
-            response = await asyncio.wait_for(call_next(request), timeout=runtime.config.request_seconds)
-        except TimeoutError:
-            return problem_response("timeout", "request exceeded deadline")
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("Referrer-Policy", "same-origin")
-        return response
+            content_length = request.headers.get("content-length")
+            if content_length is not None:
+                try:
+                    if int(content_length) > runtime.config.request_bytes:
+                        return problem_response("too_large", "request body exceeds maximum allowed size")
+                except ValueError:
+                    return problem_response("invalid", "invalid Content-Length header")
+
+            if request.method in ("POST", "PUT", "PATCH"):
+                buf = bytearray()
+                async for chunk in request.stream():
+                    buf.extend(chunk)
+                    if len(buf) > runtime.config.request_bytes:
+                        return problem_response("too_large", "request body exceeds maximum allowed size")
+                raw = bytes(buf)
+                request._body = raw
+                ctype = (request.headers.get("content-type") or "").lower()
+                if raw and "application/json" not in ctype:
+                    return problem_response("unsupported_media_type", "request body must be application/json")
+                if raw:
+                    try:
+                        parsed = json.loads(raw)
+                    except RecursionError:
+                        return problem_response("too_large", "JSON body nesting exceeds allowed depth")
+                    except ValueError:
+                        return problem_response("invalid", "request body is not valid JSON")
+                    if count_json_values(parsed, runtime.config.max_json_values) > runtime.config.max_json_values:
+                        return problem_response("too_large", "JSON body contains too many values")
+
+            try:
+                response = await asyncio.wait_for(call_next(request), timeout=runtime.config.request_seconds)
+            except TimeoutError:
+                return problem_response("timeout", "request exceeded deadline")
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            response.headers.setdefault("Referrer-Policy", "same-origin")
+            return response
+        finally:
+            with inflight_lock:
+                inflight_count -= 1
+
+    @app.exception_handler(psycopg.errors.QueryCanceled)
+    async def _query_canceled(_request: Request, _exc: psycopg.errors.QueryCanceled):
+        return problem_response("timeout", "database query exceeded deadline")
 
     @app.exception_handler(NotFound)
     async def _not_found(_request: Request, exc: NotFound):

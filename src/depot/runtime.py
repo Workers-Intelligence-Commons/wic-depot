@@ -33,10 +33,20 @@ class DepotRuntime:
         pool: DatabasePool | None = None,
         otp_provider: OtpProvider | None = None,
         oidc_provider: OidcProvider | None = None,
+        statement_timeout_ms: int | None = None,
     ):
         self.config = config
         self._owns_pool = pool is None
-        self.pool = pool if pool is not None else DatabasePool(config.postgres_dsn, min_size=1, max_size=16)
+        self.pool = (
+            pool
+            if pool is not None
+            else DatabasePool(
+                config.postgres_dsn,
+                min_size=1,
+                max_size=16,
+                statement_timeout_ms=statement_timeout_ms,
+            )
+        )
         self.store = store if store is not None else build_segment_store(config)
         self.dict_store = ZstdDictStore(self.store)
         self.reader = ContentReader(self.store, self.dict_store)

@@ -6,12 +6,13 @@ import uuid
 
 from depot.repositories.changes import advance_commit_seq
 from depot.repositories.counts import flush_count_deltas
-from depot.repositories.jobs import claim_next_job, fail_job, finish_job, recover_expired_leases
+from depot.repositories.jobs import claim_next_job, fail_job, finish_job, recover_expired_leases, requeue_job
 from depot.repositories.segment_compactor import compact_staging, merge_l0_segments
 from depot.services.email_otp import purge_expired_otp_challenges
 from depot.services.erasure_worker import run_physical_erasure_pass, sweep_obsolete_segments
 from depot.services.jobs import run_mass_update_job
-from depot.services.snapshot_freeze import rewrite_frozen_snapshot_for_erasure
+from depot.services.snapshot_freeze import freeze_snapshot, rewrite_frozen_snapshot_for_erasure
+from depot.services.snapshot_sizes import build_sizes_cache
 
 from .runtime import DepotRuntime
 
@@ -54,12 +55,20 @@ def run_worker_once(runtime: DepotRuntime, *, worker_id: str | None = None) -> b
                     erasure_id=eid,
                     snapshot_rewriter=rewrite_frozen_snapshot_for_erasure,
                 )
-                if report.erasures_still_pending > 0:
+                if report.erasures_deferred > 0:
+                    requeue_job(conn, job.id)
+                elif report.erasures_still_pending > 0:
                     fail_job(conn, job.id, "erasure still has pending tasks")
                 else:
                     finish_job(conn, job.id, state="done")
             elif job.kind == "mass_update":
                 run_mass_update_job(conn, job.id, wid)
+            elif job.kind == "snapshot_freeze":
+                freeze_snapshot(conn, runtime.store, str(job.spec["snapshot_id"]))
+                finish_job(conn, job.id, state="done")
+            elif job.kind == "snapshot_sizes":
+                build_sizes_cache(conn, runtime.store, str(job.spec["snapshot_id"]))
+                finish_job(conn, job.id, state="done")
             else:
                 fail_job(conn, job.id, f"unsupported job kind {job.kind!r}")
         except Exception as err:

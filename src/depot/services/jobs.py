@@ -18,6 +18,8 @@ from ..repositories.counts import CountDelta, record_deltas
 from ..repositories.jobs import DEFAULT_LEASE_SECONDS, JobBusy, JobRecord, get_job, list_jobs, request_cancel
 from ..repositories.lookups import ensure_score_name, ensure_tag, get_about, owner_id_by_name, owner_names
 
+from .snapshots import get_snapshot
+
 DEFAULT_SLICE_SIZE = 500
 
 
@@ -58,6 +60,44 @@ def enqueue_mass_update(
         dedup_key=dedup_key,
         account_id=account_id,
         targets=targets,
+    )
+    return get_job(conn, job_id)
+
+
+def enqueue_snapshot_freeze(
+    conn: psycopg.Connection,
+    *,
+    snapshot_id: str,
+    account_id: int | None = None,
+) -> JobRecord:
+    """Validate snapshot existence and enqueue a background Parquet freeze job."""
+    get_snapshot(conn, snapshot_id)
+    job_id = repo.enqueue_job(
+        conn,
+        kind="snapshot_freeze",
+        spec={"snapshot_id": snapshot_id},
+        priority=5,
+        dedup_key=f"snapshot_freeze:{snapshot_id}",
+        account_id=account_id,
+    )
+    return get_job(conn, job_id)
+
+
+def enqueue_snapshot_sizes(
+    conn: psycopg.Connection,
+    *,
+    snapshot_id: str,
+    account_id: int | None = None,
+) -> JobRecord:
+    """Validate snapshot existence and enqueue a background sizes-cache build job."""
+    get_snapshot(conn, snapshot_id)
+    job_id = repo.enqueue_job(
+        conn,
+        kind="snapshot_sizes",
+        spec={"snapshot_id": snapshot_id},
+        priority=5,
+        dedup_key=f"snapshot_sizes:{snapshot_id}",
+        account_id=account_id,
     )
     return get_job(conn, job_id)
 

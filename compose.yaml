@@ -1,6 +1,8 @@
-# Self-hosted wic-depot v2 stack: PostgreSQL 17 + RustFS (S3) + stateless web (Granian) + worker.
-# Copy .env.example to .env and fill required values before running: docker compose up -d
-name: wic-depot
+# Local development Compose stack for wic-depot v2:
+# PostgreSQL 17 + RustFS (S3) + stateless web service (Granian) + background worker.
+# Run directly with: docker compose up -d --build
+# Production deployment configuration lives outside this repository.
+name: wic-depot-dev
 
 services:
   postgres:
@@ -8,8 +10,9 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-depot}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?in .env, set POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-depot}
       POSTGRES_DB: ${POSTGRES_DB:-depot}
+    ports: ["127.0.0.1:${POSTGRES_PORT:-5432}:5432"]
     volumes: ["pg-data:/var/lib/postgresql/data"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-depot} -d ${POSTGRES_DB:-depot}"]
@@ -21,11 +24,17 @@ services:
     image: rustfs/rustfs@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
     restart: unless-stopped
     environment:
-      RUSTFS_ACCESS_KEY: ${DEPOT_S3_ACCESS_KEY:?in .env, set DEPOT_S3_ACCESS_KEY}
-      RUSTFS_SECRET_KEY: ${DEPOT_S3_SECRET_KEY:?in .env, set DEPOT_S3_SECRET_KEY}
+      RUSTFS_ACCESS_KEY: ${DEPOT_S3_ACCESS_KEY:-rustfsadmin}
+      RUSTFS_SECRET_KEY: ${DEPOT_S3_SECRET_KEY:-rustfsadmin}
       RUSTFS_VOLUMES: /data
       RUSTFS_ADDRESS: ":9000"
+    ports: ["127.0.0.1:${RUSTFS_PORT:-9000}:9000"]
     volumes: ["s3-data:/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 9000"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   depot:
     build: .
@@ -40,23 +49,24 @@ services:
     stop_grace_period: 45s
     depends_on:
       postgres: {condition: service_healthy}
-      rustfs: {condition: service_started}
+      rustfs: {condition: service_healthy}
     ports: ["127.0.0.1:${DEPOT_PORT:-8000}:8000"]
     environment: &depot-env
-      DEPOT_NAME: ${DEPOT_NAME:?in .env, name the depot}
-      DEPOT_MAINTAINER: ${DEPOT_MAINTAINER:?in .env, say who maintains the depot}
-      DEPOT_TAKEDOWN_CONTACT: ${DEPOT_TAKEDOWN_CONTACT:?in .env, say where to ask for a takedown}
-      DEPOT_POSTGRES_DSN: postgresql://${POSTGRES_USER:-depot}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-depot}
-      DEPOT_IDENTITY_SECRET: ${DEPOT_IDENTITY_SECRET:?in .env, set DEPOT_IDENTITY_SECRET}
+      DEPOT_NAME: ${DEPOT_NAME:-dev-depot}
+      DEPOT_MAINTAINER: ${DEPOT_MAINTAINER:-Local Developer}
+      DEPOT_TAKEDOWN_CONTACT: ${DEPOT_TAKEDOWN_CONTACT:-dev@localhost}
+      DEPOT_POSTGRES_DSN: postgresql://${POSTGRES_USER:-depot}:${POSTGRES_PASSWORD:-depot}@postgres:5432/${POSTGRES_DB:-depot}
+      DEPOT_IDENTITY_SECRET: ${DEPOT_IDENTITY_SECRET:-local-dev-identity-secret-change-me}
       DEPOT_SEGMENT_BACKEND: ${DEPOT_SEGMENT_BACKEND:-s3}
       DEPOT_SEGMENTS_DIR: /data/segments
       DEPOT_S3_ENDPOINT: ${DEPOT_S3_ENDPOINT:-http://rustfs:9000}
       DEPOT_S3_BUCKET: ${DEPOT_S3_BUCKET:-wic-depot-segments}
-      DEPOT_S3_ACCESS_KEY: ${DEPOT_S3_ACCESS_KEY}
-      DEPOT_S3_SECRET_KEY: ${DEPOT_S3_SECRET_KEY}
+      DEPOT_S3_ACCESS_KEY: ${DEPOT_S3_ACCESS_KEY:-rustfsadmin}
+      DEPOT_S3_SECRET_KEY: ${DEPOT_S3_SECRET_KEY:-rustfsadmin}
       DEPOT_S3_REGION: ${DEPOT_S3_REGION:-us-east-1}
       DEPOT_S3_PREFIX: ${DEPOT_S3_PREFIX:-}
-      DEPOT_COOKIE_SECURE: ${DEPOT_COOKIE_SECURE:-true}
+      DEPOT_S3_AUTO_CREATE_BUCKET: ${DEPOT_S3_AUTO_CREATE_BUCKET:-true}
+      DEPOT_COOKIE_SECURE: ${DEPOT_COOKIE_SECURE:-false}
       DEPOT_OIDC_ISSUER: ${DEPOT_OIDC_ISSUER:-}
       DEPOT_OIDC_CLIENT_ID: ${DEPOT_OIDC_CLIENT_ID:-}
       DEPOT_OIDC_CLIENT_SECRET: ${DEPOT_OIDC_CLIENT_SECRET:-}
@@ -66,10 +76,11 @@ services:
       DEPOT_SMTP_FROM: ${DEPOT_SMTP_FROM:-}
       DEPOT_SMTP_USER: ${DEPOT_SMTP_USER:-}
       DEPOT_SMTP_PASSWORD: ${DEPOT_SMTP_PASSWORD:-}
-      DEPOT_URL: ${DEPOT_URL:-}
-      DEPOT_HOSTS: depot,${DOMAIN:-},${DEPOT_HOSTS:-}
+      DEPOT_URL: ${DEPOT_URL:-http://127.0.0.1:8000}
+      DEPOT_HOSTS: depot,${DEPOT_HOSTS:-}
       DEPOT_REQUEST_SECONDS: ${DEPOT_REQUEST_SECONDS:-90}
       DEPOT_REQUEST_BYTES: ${DEPOT_REQUEST_BYTES:-16777216}
+      DEPOT_CONNECTIONS: ${DEPOT_CONNECTIONS:-256}
     logging: {driver: json-file, options: {max-size: 10m, max-file: "5"}}
 
   depot-worker:
@@ -84,33 +95,13 @@ services:
     security_opt: ["no-new-privileges:true"]
     depends_on:
       postgres: {condition: service_healthy}
-      rustfs: {condition: service_started}
+      rustfs: {condition: service_healthy}
       depot: {condition: service_healthy}
     environment: *depot-env
     command: ["depot", "worker"]
-    logging: {driver: json-file, options: {max-size: 10m, max-file: "5"}}
-
-  caddy:
-    image: caddy:2.10@sha256:c3d7ee5d2b11f9dc54f947f68a734c84e9c9666c92c88a7f30b9cba5da182adb
-    profiles: [https]
-    restart: unless-stopped
-    read_only: true
-    cap_drop: [ALL]
-    cap_add: [NET_BIND_SERVICE]
-    depends_on: {depot: {condition: service_healthy}}
-    ports: ["${HTTP_PORT:-80}:80", "${HTTPS_PORT:-443}:443", "${HTTPS_PORT:-443}:443/udp"]
-    volumes: ["./docker/Caddyfile:/etc/caddy/Caddyfile:ro", "caddy-data:/data", "caddy-config:/config"]
-    environment:
-      DOMAIN: ${DOMAIN:-localhost}
     logging: {driver: json-file, options: {max-size: 10m, max-file: "5"}}
 
 volumes:
   pg-data:
   s3-data:
   segments-data:
-  caddy-data:
-  caddy-config:
-
-networks:
-  default:
-    name: ${DEPOT_NETWORK:-wic-depot}

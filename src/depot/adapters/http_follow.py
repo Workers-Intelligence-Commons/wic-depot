@@ -11,9 +11,10 @@ from ..domain.errors import UpstreamUnreachable
 class HttpFollowTransport:
     """Stdlib HTTP client targeting an upstream depot's /v1/follow/* routes."""
 
-    def __init__(self, base_url: str, *, timeout: float = 60.0):
+    def __init__(self, base_url: str, *, timeout: float = 60.0, max_response_bytes: int = 64 << 20):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.max_response_bytes = max_response_bytes
 
     def _request(self, path: str, payload: dict | None = None) -> dict:
         url = f"{self.base_url}{path}"
@@ -24,7 +25,10 @@ class HttpFollowTransport:
         req = urllib.request.Request(url, data=data, headers=headers, method="GET" if data is None else "POST")
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                raw = resp.read(self.max_response_bytes + 1)
+                if len(raw) > self.max_response_bytes:
+                    raise UpstreamUnreachable(f"follow response from {url} exceeded {self.max_response_bytes} bytes")
+                return json.loads(raw.decode("utf-8"))
         except (urllib.error.URLError, OSError, json.JSONDecodeError) as err:
             raise UpstreamUnreachable(f"follow request to {url} failed: {err}") from err
 
