@@ -1,33 +1,34 @@
-# The public depot web app (docs/web.md): `depot web` on one depot
-# file, behind nginx, with a Let's Encrypt certificate that certbot keeps, for
-# depot.workers-intelligence-commons.org behind Cloudflare's proxy. From this
-# folder:
+# The public depot web app (docs/web.md): stateless wic-depot v2 backed by
+# PostgreSQL 17 and RustFS (S3-compatible immutable segment store), with a
+# background worker, behind nginx and a Let's Encrypt certificate kept by
+# certbot, for depot.workers-intelligence-commons.org behind Cloudflare's proxy.
+# From this folder:
 #
 #     docker compose up -d
 #
 # and, to update, `git pull --recurse-submodules` then `docker compose up -d --build`.
 #
 # Settings, from the environment or the .env file of this folder (never the
-# repository's .env, whose keys reach more than this dock):
+# repository's .env):
 #
-#     DEPOT_FOLDER       the host's folder that holds the depot's file, wpt-depot.sqlite
-#                        (such as /home/ubuntu/depot); required. SQLite writes its -wal and
-#                        -shm files, the depot its .waiting folder, the queue its
-#                        wpt-depot.sqlite.jobs file and the jobs their wpt-depot.sqlite.work
-#                        folder beside the file, and the dock its local copies in cache/
-#     DEPOT_USER         uid:gid the app runs as, which must be able to write in that
-#                        folder (default 1000:1000)
-#     DOCK               the address of the dock that keeps the backups and the Translate
-#                        button's models; unset, the Translate button has no model
-#     DOCK_TOKEN         the token that dock knows this depot by, to send backups
-#     CERTBOT_EMAIL      the address Let's Encrypt writes to about the certificate; required
+#     POSTGRES_PASSWORD       password for the PostgreSQL user; required
+#     DEPOT_NAME              name of the depot; required
+#     DEPOT_MAINTAINER        who maintains the depot; required
+#     DEPOT_TAKEDOWN_CONTACT  where to ask for a takedown; required
+#     DEPOT_IDENTITY_SECRET   HMAC secret for private account links; required
+#     DEPOT_S3_ACCESS_KEY     access key for RustFS / S3; required
+#     DEPOT_S3_SECRET_KEY     secret key for RustFS / S3; required
+#     CERTBOT_EMAIL           the address Let's Encrypt writes to about the certificate; required
+#     DEPOT_USER              uid:gid the app and worker run as (default 1000:1000)
 #
 # Every service uses the host's network: ports Docker publishes would pass
 # around ufw, which lets only Cloudflare's address ranges reach ports 80 and
-# 443. The app listens on 127.0.0.1:8780 (Dockerfile), where nginx reaches it
-# (nginx/https.conf); nothing else on the host may listen on 80, 443 or 8780. nginx reads
-# the host's /etc/wpt-depot-web/cloudflare-real-ip.conf, which the host's
-# timer wpt-depot-cloudflare writes; it must run once before the first start.
+# 443. PostgreSQL (127.0.0.1:5432), RustFS (127.0.0.1:9000), and the app
+# (127.0.0.1:8780) bind loopback only, where nginx reaches the app
+# (nginx/https.conf); nothing else on the host may listen on 80, 443, 5432,
+# 8780 or 9000. nginx reads the host's /etc/wpt-depot-web/cloudflare-real-ip.conf,
+# which the host's timer wpt-depot-cloudflare writes; it must run once before
+# the first start.
 name: wpt-depot-web
 
 # Docker keeps every line of a service's log unless told to stop.
@@ -36,6 +37,37 @@ x-logs: &logs
   options: {max-size: 10m, max-file: "5"}
 
 services:
+  postgres:
+    image: postgres:17-alpine
+    network_mode: host
+    restart: unless-stopped
+    command: ["postgres", "-c", "listen_addresses=127.0.0.1"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-depot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?in .env, set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-depot}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    logging: *logs
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-depot} -d ${POSTGRES_DB:-depot}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  rustfs:
+    image: rustfs/rustfs@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      RUSTFS_ACCESS_KEY: ${DEPOT_S3_ACCESS_KEY:?in .env, set DEPOT_S3_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${DEPOT_S3_SECRET_KEY:?in .env, set DEPOT_S3_SECRET_KEY}
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: "127.0.0.1:9000"
+    volumes:
+      - s3-data:/data
+    logging: *logs
+
   app:
     build:
       context: ..
@@ -43,14 +75,45 @@ services:
     network_mode: host
     init: true
     user: ${DEPOT_USER:-1000:1000}
-    environment:
-      DEPOT: /depot/wpt-depot.sqlite
-      DEPOT_URL: https://depot.workers-intelligence-commons.org  # what an order names it by
-      XDG_CACHE_HOME: /depot/cache
-      DOCK: ${DOCK:-}
-      DOCK_TOKEN: ${DOCK_TOKEN:-}
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      rustfs: {condition: service_started}
+    environment: &depot-env
+      DEPOT_HOST: 127.0.0.1
+      DEPOT_PORT: "8780"
+      DEPOT_NAME: ${DEPOT_NAME:?in .env, name the depot}
+      DEPOT_MAINTAINER: ${DEPOT_MAINTAINER:?in .env, say who maintains the depot}
+      DEPOT_TAKEDOWN_CONTACT: ${DEPOT_TAKEDOWN_CONTACT:?in .env, say where to ask for a takedown}
+      DEPOT_POSTGRES_DSN: postgresql://${POSTGRES_USER:-depot}:${POSTGRES_PASSWORD}@127.0.0.1:5432/${POSTGRES_DB:-depot}
+      DEPOT_IDENTITY_SECRET: ${DEPOT_IDENTITY_SECRET:?in .env, set DEPOT_IDENTITY_SECRET}
+      DEPOT_SEGMENT_BACKEND: ${DEPOT_SEGMENT_BACKEND:-s3}
+      DEPOT_SEGMENTS_DIR: /data/segments
+      DEPOT_S3_ENDPOINT: ${DEPOT_S3_ENDPOINT:-http://127.0.0.1:9000}
+      DEPOT_S3_BUCKET: ${DEPOT_S3_BUCKET:-wic-depot-segments}
+      DEPOT_S3_ACCESS_KEY: ${DEPOT_S3_ACCESS_KEY}
+      DEPOT_S3_SECRET_KEY: ${DEPOT_S3_SECRET_KEY}
+      DEPOT_S3_REGION: ${DEPOT_S3_REGION:-us-east-1}
+      DEPOT_S3_PREFIX: ${DEPOT_S3_PREFIX:-}
+      DEPOT_COOKIE_SECURE: ${DEPOT_COOKIE_SECURE:-true}
+      DEPOT_OIDC_ISSUER: ${DEPOT_OIDC_ISSUER:-}
+      DEPOT_OIDC_CLIENT_ID: ${DEPOT_OIDC_CLIENT_ID:-}
+      DEPOT_OIDC_CLIENT_SECRET: ${DEPOT_OIDC_CLIENT_SECRET:-}
+      DEPOT_OIDC_REDIRECT_URI: ${DEPOT_OIDC_REDIRECT_URI:-}
+      DEPOT_SMTP_HOST: ${DEPOT_SMTP_HOST:-}
+      DEPOT_SMTP_PORT: ${DEPOT_SMTP_PORT:-587}
+      DEPOT_SMTP_FROM: ${DEPOT_SMTP_FROM:-}
+      DEPOT_SMTP_USER: ${DEPOT_SMTP_USER:-}
+      DEPOT_SMTP_PASSWORD: ${DEPOT_SMTP_PASSWORD:-}
+      DEPOT_URL: https://depot.workers-intelligence-commons.org
+      DEPOT_HOSTS: 127.0.0.1:8780,depot.workers-intelligence-commons.org
+      DEPOT_REQUEST_SECONDS: ${DEPOT_REQUEST_SECONDS:-90}
+      DEPOT_REQUEST_BYTES: ${DEPOT_REQUEST_BYTES:-16777216}
     volumes:
-      - ${DEPOT_FOLDER:?set DEPOT_FOLDER, the host folder that holds wpt-depot.sqlite (docs/web.md)}:/depot
+      - segments-data:/data
     restart: unless-stopped
     logging: *logs
     stop_grace_period: 45s
@@ -59,6 +122,28 @@ services:
       interval: 30s
       timeout: 12s
       start_period: 120s
+
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    network_mode: host
+    init: true
+    user: ${DEPOT_USER:-1000:1000}
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      rustfs: {condition: service_started}
+      app: {condition: service_healthy}
+    environment: *depot-env
+    command: ["depot", "worker"]
+    volumes:
+      - segments-data:/data
+    restart: unless-stopped
+    logging: *logs
 
   nginx:
     build: nginx
@@ -101,5 +186,8 @@ services:
     logging: *logs
 
 volumes:
+  pg-data:
+  s3-data:
+  segments-data:
   letsencrypt:
   acme-challenge:

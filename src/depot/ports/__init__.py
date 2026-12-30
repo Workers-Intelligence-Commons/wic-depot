@@ -1,0 +1,57 @@
+"""Port contracts (Protocols) and typed boundary failures."""
+
+from .auth_provider import (
+    AuthError,
+    ChallengeExpired,
+    EmailSender,
+    InvalidCredentials,
+    LinkConflict,
+    OidcProvider,
+    OtpProvider,
+    ProviderError,
+    TooManyAttempts,
+    Unauthenticated,
+    VerifiedIdentity,
+    subject_hash,
+    token_hash,
+)
+from .follow_transport import FollowTransport
+from .segment_store import (
+    InvalidKey,
+    PartNotFound,
+    RangeOutOfBounds,
+    SegmentNotFound,
+    SegmentStore,
+    StorageError,
+    StorageIOError,
+    StoredObject,
+    VersioningEnabledError,
+    validate_key,
+)
+
+__all__ = [
+    "AuthError",
+    "ChallengeExpired",
+    "EmailSender",
+    "FollowTransport",
+    "InvalidCredentials",
+    "InvalidKey",
+    "LinkConflict",
+    "OidcProvider",
+    "OtpProvider",
+    "PartNotFound",
+    "ProviderError",
+    "RangeOutOfBounds",
+    "SegmentNotFound",
+    "SegmentStore",
+    "StorageError",
+    "StorageIOError",
+    "StoredObject",
+    "TooManyAttempts",
+    "Unauthenticated",
+    "VerifiedIdentity",
+    "VersioningEnabledError",
+    "subject_hash",
+    "token_hash",
+    "validate_key",
+]

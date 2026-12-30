@@ -1,9 +1,11 @@
 # What enters the build of Dockerfile beside this file, from the repository's root:
-# the code and what builds it, and nothing a machine adds (settings, environments, builds)
+# the code and what builds it, and nothing a machine adds (settings, environments, builds, migration scripts)
 *
 !src
 !ui
 !vendor
+!migrations
+!docker/start.sh
 !README.md
 !package.json
 !bun.lock

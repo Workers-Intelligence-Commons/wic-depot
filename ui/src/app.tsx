@@ -1,52 +1,65 @@
-import { ButtonLink, Mark } from "@workers-intelligence-commons/components";
-import { useEffect, useRef } from "react";
-import { useAbout } from "./about";
-import { pages, type Page } from "./pages";
-import { RunningJobs } from "./pages/jobs";
-import { href, usePlace } from "./route";
-import { Notice } from "./notice";
-import { textsPlace } from "./texts/place";
+import { Mark } from "@workers-intelligence-commons/components";
+import { useEffect, useState } from "react";
+import { apiGet, type AuthProviders, type AuthState } from "./api";
+import { AddTextView } from "./add";
+import { AuthPanel } from "./auth";
+import { ErasuresView } from "./erasures";
+import { JobsView } from "./jobs";
+import { SearchView } from "./search";
+import { SnapshotsView } from "./snapshots";
 
-// shown in a pane of another page (pages/strip.tsx, TextPane): the page alone, without the bar of pages
-const FRAMED = (() => { try { return window.self !== window.top; } catch { return true; } })();
-
-const GROUPS: { group: Page["group"]; label: string }[] = [{ group: "data", label: "Data" }, { group: "setup", label: "Setup" }, { group: "help", label: "Help" }];
+type Tab = "texts" | "snapshots" | "jobs" | "erasures" | "add";
 
 export function App() {
-  const place = usePlace();
-  const { about } = useAbout();
-  const page = pages.find((p) => p.path === (place.parts[0] ?? "")) ?? pages[0];
-  const under = typeof page.under === "function" ? page.under(place.query) : page.under;
-  // on a phone the navigation is one line that scrolls sideways: the current page is brought into it
-  const nav = useRef<HTMLElement>(null);
+  const [tab, setTab] = useState<Tab>("texts");
+  const [depotName, setDepotName] = useState("depot");
+  const [auth, setAuth] = useState<AuthState>({ authenticated: false, account_id: null, linked_providers: [] });
+  const [providers, setProviders] = useState<AuthProviders>({ oidc: false, email_otp: false });
+
+  async function refreshSession() {
+    const [me, prov, about] = await Promise.all([
+      apiGet<AuthState>("/api/auth/me"),
+      apiGet<AuthProviders>("/api/auth/providers"),
+      apiGet<{ about: { name: string } }>("/api/about"),
+    ]);
+    if (me.ok) setAuth(me.data);
+    if (prov.ok) setProviders(prov.data);
+    if (about.ok) setDepotName(about.data.about.name);
+  }
+
   useEffect(() => {
-    const at = nav.current?.querySelector<HTMLElement>("[aria-current]");
-    if (at && nav.current && nav.current.scrollWidth > nav.current.clientWidth) nav.current.scrollLeft = at.offsetLeft - nav.current.offsetLeft - 16;
-  }, [page]);
+    void refreshSession();
+  }, []);
+
   return (
-    <div className={`wrap${page.full ? " full" : ""}${FRAMED ? " framed" : ""}`}>
-      {!FRAMED && <header className="top">
-        <a className="home wic-focus" href={href([])} aria-label="Overview of the depot" aria-current={page.path === "" ? "page" : undefined}>
+    <div className="v2-shell">
+      <header className="v2-header">
+        <div className="v2-brand">
           <Mark name="wic" height={24} />
-          <span className="cue">{about ? about.about.name : "depot"}</span>
-        </a>
-        <nav ref={nav} aria-label="Pages of the depot" className="pages">
-          {GROUPS.map(({ group, label }) => (
-            <ul key={label} className="page-group cue" aria-label={label}>
-              {pages.filter((p) => p.group === group).map((p) => (
-                <li key={p.path}>
-                  <a href={p.path === "texts" ? textsPlace() : href([p.path])} aria-current={p === page ? "page" : p.path === under ? "true" : undefined}>{p.title}</a>
-                </li>
-              ))}
-            </ul>
+          <strong>{depotName}</strong>
+        </div>
+        <nav aria-label="Depot navigation" className="v2-nav">
+          {(["texts", "snapshots", "jobs", "erasures", "add"] as Tab[]).map((key) => (
+            <button
+              key={key}
+              type="button"
+              className={`v2-tab${tab === key ? " active" : ""}`}
+              onClick={() => setTab(key)}
+            >
+              {key === "add" ? "Add a text" : key[0].toUpperCase() + key.slice(1)}
+            </button>
           ))}
         </nav>
-        <RunningJobs />
-        <ButtonLink variant="quiet" href={href(["add"])}>Add a text</ButtonLink>
-      </header>}
-      <main>
-        <Notice />
-        <page.Component rest={place.parts.slice(1)} query={place.query} />
+        <AuthPanel auth={auth} providers={providers} onChanged={() => void refreshSession()} />
+      </header>
+      <main className="v2-main">
+        {tab === "texts" && (
+          <SearchView authenticated={auth.authenticated} onJobCreated={() => setTab("jobs")} />
+        )}
+        {tab === "snapshots" && <SnapshotsView authenticated={auth.authenticated} />}
+        {tab === "jobs" && <JobsView />}
+        {tab === "erasures" && <ErasuresView authenticated={auth.authenticated} />}
+        {tab === "add" && <AddTextView authenticated={auth.authenticated} />}
       </main>
     </div>
   );

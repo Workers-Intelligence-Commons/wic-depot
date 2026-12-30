@@ -1,0 +1,41 @@
+"""PostgreSQL and segment-storage repositories (all SQL lives in this package)."""
+
+from . import (
+    accounts,
+    catalog,
+    changes,
+    counts,
+    database,
+    erasure_worker,
+    erasures,
+    follow_feed,
+    follow_sync,
+    jobs,
+    lookups,
+    search,
+    segment_compactor,
+    segment_dicts,
+    segment_reader,
+    snapshot_freeze,
+    snapshots,
+)
+
+__all__ = [
+    "accounts",
+    "catalog",
+    "changes",
+    "counts",
+    "database",
+    "erasure_worker",
+    "erasures",
+    "follow_feed",
+    "follow_sync",
+    "jobs",
+    "lookups",
+    "search",
+    "segment_compactor",
+    "segment_dicts",
+    "segment_reader",
+    "snapshot_freeze",
+    "snapshots",
+]

@@ -5,6 +5,7 @@
 !LICENSE
 !package.json
 !bun.lock
+!migrations
 !src
 !ui
 !vendor
@@ -14,4 +15,5 @@
 **/node_modules
 **/dist
 **/__pycache__
-src/depot_app/web/interface
+src/depot/interface
+tools

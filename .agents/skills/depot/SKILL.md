@@ -1,6 +1,6 @@
 ---
 name: depot
-description: Use before changing the depot's code (its tables, indexes, kinds, queries, services, commands or web app), and before making any change to a depot's content on someone's behalf.
+description: Use before changing the depot's code (its migrations, tables, indexes, kinds, repositories, services, commands, worker or web app), and before making any change to a depot's content on someone's behalf.
 ---
 
 # Working on the depot
@@ -10,14 +10,17 @@ description: Use before changing the depot's code (its tables, indexes, kinds, q
 Every piece of content in the depot, text or not, carries:
 
 - its license, whose full text the depot holds;
-- the name and email of the person responsible for each change to it;
+- the person responsible for each change to it;
 - its credits: the authors of what was added. They are empty when the
   person responsible made it alone, such as a conversation they wrote by
   hand.
 
-The person responsible is always a human, never a model. When you make a
-change for the user, it is their name and email: ask them before using
-them, because they become public.
+The person responsible is always a human, never a model. Authenticated
+changes record an opaque `account_id`; personal contact details live only in
+private `account_links` records and are never returned over HTTP or copied
+into public content rows. Looking up who to contact for an account stays a
+CLI-only operator command. When you make a change for the user, ask before
+using any identity or account information that becomes visible.
 
 A program never decides on a text: only a person admits or refuses it. Never
 write code that decides.
@@ -32,85 +35,80 @@ takes and the speed it gives.
 A table never exists only to serve one other query. A separate table
 exists because different queries read it, each asking something different.
 
+Store text bodies in immutable segments outside PostgreSQL (a local
+directory or an S3-compatible store), never inside PostgreSQL catalog rows.
+
 ## Changing the depot's layout
 
-Any change to a table, a column, an index or the schema of a kind is a new
-format:
+Any change to a table, a column, an index or a constraint is a new numbered
+SQL migration in `migrations/` (`NNNN_description.sql`), run by
+`depot migrate`:
 
-- raise `FORMAT` and add the upgrade step from the format before, with its
-  test;
-- the step names the columns it reads and writes itself, never through the
-  current layout;
-- it touches only the tables its change concerns, and running it again
-  changes nothing.
+- never edit a migration that has already been applied;
+- write the migration using explicit column names, never through runtime
+  code that reflects the current layout;
+- keep migrations safe to run against a database that already ran earlier
+  migrations, and verify that running `depot migrate` a second time changes
+  nothing.
 
-The upgrade keeps a chain of steps only from `OLDEST` (`depot.schema`)
-up: a depot of an older format is refused, and the code of the steps below
-stays in git history. Drop the oldest steps, with their tests, by raising
-`OLDEST`, once no depot of those formats is left to upgrade. A test of a
-step builds a depot with the current code and makes it older by hand
-(`made_older` in `test_format.py`); the repository holds no binary depot
-of an old format.
+Every table has a primary key.
 
-Every table has a primary key: the backups name each row by it.
+## Layers and operations
 
-## Adding an operation
+An operation is a service in `src/depot/services/`. The CLI and HTTP routes
+(`src/depot/controllers/`) only read input, call the service and return the
+result: no business rule lives in them, so the two cannot disagree.
 
-An operation is a service in `depot`. The command and the web route only read
-the input, call the service and show the result: no rule lives in them, so
-the two cannot disagree.
+Keep the package boundaries inside `src/depot/`:
 
-Work on the content gets both a command and a route. Administrative
-operations, on the whole depot or the machine (pull, upgrade, backup,
-restore, recount, the depot's maintainer, cancelling a job), are commands
-only.
+- put all SQL in `src/depot/repositories/`. Test: search outside
+  `src/depot/repositories/` for `.execute(` or `.executemany(`; any match
+  breaks this rule;
+- keep static queries prepared (`prepare_threshold=0`); pass `prepare=False`
+  only for DDL, utility commands, and dynamically assembled SQL;
+- keep `src/depot/domain/`, `src/depot/ports/`, and `src/depot/adapters/`
+  free of `psycopg` imports;
+- controllers import services and domain types, never repositories or
+  adapters;
+- services depend on ports rather than concrete adapters; wire concrete
+  adapters in `src/depot/runtime.py`.
+
+Work on content gets both a command and a route. Administrative operations
+on the whole depot or the machine (migrate, init, worker, account contact
+lookup) are commands only.
 
 ## What other services ask is a contract
 
-Other services reach a depot only over HTTP, under `/v1/`, at the address
-of its web app. `openapi.yaml` describes those routes, and
-is the only thing of the depot they hold: they generate their client from
-it. A route answers exactly what it describes, so a change starts there.
-`tests/test_service.py` asks every route it describes and holds each
-answer to it.
+Other services reach a depot only over HTTP, under `/v1/` (including
+`/v1/follow/*`), at the address of its web app. `openapi.yaml` describes
+those routes, and is the only thing of the depot other services hold. A
+route answers exactly what `openapi.yaml` describes, so a contract change
+starts in `openapi.yaml`.
 
-These routes only read, and anyone may call them. Worker processes answer
-them (`depot_app.v1`), never the web app's own process, which a long read
-would make wait.
-
-`depot.api` is what these routes read through. It is the only module of
-`depot` that code outside the depot may import. Its contract is
-`docs/api.md`, and the module's docstring points to it
-without repeating it. A change to the module changes that document in the
-same commit.
+These routes only read, and anyone may call them.
 
 ## Anyone may send anything
 
-Whoever reaches a depot has no account, so a request is held to be hostile:
+Whoever reaches a depot may be unauthenticated, so every request is held to
+be hostile:
 
-- A person's SQL, or the words of their search, runs only in a reader
-  process (`depot_app.readers`), under a limit of time and memory. It never
-  runs in the web app's process, nor inside a write: a write takes the texts
-  chosen before it began (`Depot.selected`).
-- Whatever grows with a request has a limit (`depot_app.limits`), far above
-  what an honest caller sends. `openapi.yaml` says it where a caller meets
-  it, and going past it is a problem with a code of its own.
-- A loop of a read that may last calls `stopping.check()`, so that it ends
-  with its deadline or its caller.
-- A process the service starts calls `processes.bound()` first, so that it
-  ends with the service, however the service ended.
+- Never execute free-form SQL over HTTP.
+- Require narrowing structured filters before scanning segment bodies.
+- Cap everything that grows with a request (body bytes, JSON value count,
+  page sizes, batch sizes). State each limit in `openapi.yaml` where a
+  caller meets it, and return a structured problem response when a request
+  exceeds it.
+- Run long or bulk work in PostgreSQL-backed background worker jobs
+  (`depot worker`), never inside an HTTP request handler.
 
 To test a new route, picture the longest, largest and slowest request it can
 get, sent by a hundred callers who then leave. `GET /v1/health` still
-answers, others still write, and nothing works any more a few seconds later.
-Write that test in `tests/test_limits.py`.
+answers, others still write, and the service stays healthy a few seconds
+later.
 
 ## The depot stands alone
 
 The depot imports no code of WPT, of the dock or of the freight, tests
-included. It asks the dock over HTTP, through a client generated from the
-copy of the dock's description it keeps
-(`src/depot_app/dock.openapi.yaml`). Never edit that client by hand: run
-`scripts/generate_dock_client.py` after changing the copy. The tests play
-the dock with `tests/support/stand_in_dock.py`, which checks each request
-and each answer against that copy.
+included. Keep one-shot migration tools (`tools/migrate_v1_to_v2.py`) and
+the optional `apsw` dependency (`migrate` extra) out of `src/depot/` and out
+of production container images.

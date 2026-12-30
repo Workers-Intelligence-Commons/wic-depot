@@ -9,4 +9,4 @@ dist/
 .env
 !.env.example
 node_modules/
-src/depot_app/web/interface/
+src/depot/interface/

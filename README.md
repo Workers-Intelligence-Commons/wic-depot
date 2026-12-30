@@ -1,224 +1,108 @@
 # wic-depot
 
-The depot is where people gather texts and items for training models, and
-decide together what enters. Each one carries its license, the person
-responsible for it and its credits. Nothing is admitted by a program. A
-snapshot names the texts admitted at one moment, so what was made from it
-can be made again, and an erasure reaches everything that read a text.
+A depot stores texts and structured items for model training, with their licenses, credits, decisions, erasures, and snapshots. Every item carries its license and its credits. Only a human admits or refuses an item. A snapshot freezes the set of texts admitted at one moment so later work can read the same set again. An admitted erasure removes the targeted passages from PostgreSQL, sealed segments, caches, and frozen Parquet archives.
 
-A depot is one SQLite file, served with its web app. The public one is
-https://depot.workers-intelligence-commons.org.
+A v2 depot stores metadata in PostgreSQL 17 and content in immutable object segments. Those segments live in a local directory or an S3-compatible store, for example RustFS, Garage, or SeaweedFS. A stateless FastAPI and Granian process serves HTTP requests, and a separate worker process handles background jobs and maintenance.
 
-There is no login: whoever reaches a depot reads it and writes to it. Out of
-the box it is open to its own machine alone.
+## Authentication and privacy
 
-## With Docker
+Writing to the depot requires a verified session cookie issued through OpenID Connect (SSO) or an 8-digit email one-time code. People can link more than one login method to one account.
 
-It takes Git, and Docker with Compose.
+Public tables, HTTP responses, snapshots, exports, and `follow` feeds expose only an opaque numeric `account_id`. Verified contacts live only in the instance-local private table `account_links`, and no HTTP route exposes that table. Operators look up who made a decision only from the command line. These commands perform that lookup:
+
+```sh
+depot account contact <account_id>
+depot decision contact <decision_id>
+```
+
+## Quick start with Docker Compose
+
+Clone the repository with submodules, copy `.env.example` to `.env`, and set the required values (`DEPOT_NAME`, `DEPOT_MAINTAINER`, `DEPOT_TAKEDOWN_CONTACT`, `POSTGRES_PASSWORD`, `DEPOT_IDENTITY_SECRET`, `DEPOT_S3_ACCESS_KEY`, `DEPOT_S3_SECRET_KEY`). Then start the stack:
 
 ```sh
 git clone --recurse-submodules https://github.com/Workers-Intelligence-Commons/wic-depot
 cd wic-depot
 cp .env.example .env
-```
-
-In `.env`, fill `DEPOT_NAME`, `DEPOT_MAINTAINER` and
-`DEPOT_TAKEDOWN_CONTACT`: the name of your depot, who maintains it, and where
-to ask for a takedown. Then start it:
-
-```sh
-docker compose up -d --wait
-```
-
-The pages are on http://localhost:8000. The depot is kept in a Docker volume,
-through every restart and update.
-
-## Without Docker
-
-It takes Git, [uv](https://docs.astral.sh/uv/), and [Bun](https://bun.sh),
-which builds the pages the first time. Without Bun, the service answers
-everything but the pages.
-
-```sh
-git clone --recurse-submodules https://github.com/Workers-Intelligence-Commons/wic-depot
-cd wic-depot
-uv sync
-uv run depot new my-depot.sqlite --name my-depot --maintainer "Your name" --takedown-contact you@example.org
-echo "DEPOT=my-depot.sqlite" >> .env
-uv run depot serve
-```
-
-The pages are on http://localhost:8000. Ctrl+C stops the service.
-
-Each write leaves a file in `my-depot.sqlite.waiting/`, which the next
-[backup](#backup) sends. If nothing will back this depot up, say so once, and
-no file is kept:
-
-```sh
-uv run depot backup --off
-```
-
-`uv run depot --help` lists the commands, which work on the depot while it is
-served. With Docker, they run as `docker compose exec depot depot --help`.
-
-## A first text
-
-Add the license of your text, with its official text, then the text:
-
-```sh
-curl https://creativecommons.org/publicdomain/zero/1.0/legalcode.txt -o cc0.txt
-uv run depot license add CC0-1.0 "Creative Commons Zero v1.0 Universal" cc0.txt
-curl http://localhost:8000/api/texts -H "Content-Type: application/json" -d '{
-  "text": "The quick fox.", "licenses": ["CC0-1.0"],
-  "declaration": {"name": "Your name", "email": "you@example.org", "accepted": true}}'
-curl http://localhost:8000/v1/about
-```
-
-With Docker, the second command is:
-
-```sh
-docker compose exec -T depot sh -c 'cat > /tmp/cc0.txt && depot license add CC0-1.0 "Creative Commons Zero v1.0 Universal" /tmp/cc0.txt' < cc0.txt
-```
-
-The text waits for a decision on the page Texts.
-
-## Asking it from another program
-
-`openapi.yaml` describes the routes under `/v1/`, with their limits. They
-only read, and anyone who reaches the depot may call them. The routes the
-pages use are described at `/api/openapi.json`. A body is sent as
-`application/json`.
-
-`GET /v1/health` answers 204 with the service's version in the header
-`Service-Version`. A program made for one version is served by any other
-whose first two numbers are the same.
-
-## On a server
-
-Point a domain name at the server and open its ports 80 and 443. In `.env`,
-set `DOMAIN` to that name and `DEPOT_URL` to `https://` and that name. Then:
-
-```sh
-docker compose --profile https up -d --wait
-```
-
-Caddy gets a certificate for the name and renews it. The depot itself stays
-closed to the network. Everyone who reaches the name can write to the depot:
-to keep it to some people, put your own login in front.
-
-### Backup
-
-A [wic-dock](https://github.com/Workers-Intelligence-Commons/wic-dock) keeps
-the backups. Set its address, `DOCK`, with `https://` when it is on another
-machine since the token crosses the network, and `DOCK_TOKEN` in `.env`, run
-`docker compose up -d --wait`, then:
-
-```sh
-docker compose exec depot depot backup
-```
-
-The first run sends the whole depot, the next ones what changed. Run it from
-a timer, for example this line of `crontab -e`, every hour:
-
-```
-0 * * * * cd /path/to/wic-depot && docker compose exec -T depot depot backup
-```
-
-Without Docker, the commands are the same after `uv run`: `uv run depot
-backup`, with `DOCK` and `DOCK_TOKEN` in `.env`. If no dock will keep the
-backups, `docker compose exec depot depot backup --off` stops the depot from
-keeping a file of each write for them.
-
-To check the backups the dock holds, whatever version sent them, have them
-restored beside the depot and compared with it row by row. It takes twice the
-room of the depot, then removes what it restored:
-
-```sh
-docker compose exec depot depot backup --check
-```
-
-For a dock run by another Compose file of the same machine, set
-`DEPOT_NETWORK` to the name of its network, and `DOCK` to its name there, for
-example `DEPOT_NETWORK=wic-dock` and `DOCK=http://dock:8001`.
-
-Without a dock, stop the depot and copy its folder:
-
-```sh
-docker compose stop depot
-docker compose run --rm -T depot tar -cz -C /data . > depot.tar.gz
-docker compose start depot
-```
-
-### Restore
-
-The depot is lost, or you want it back as it was. These commands put what is
-left of it in a folder of its own, make the depot again from the backups, and
-start it. `.env` holds the `DOCK` and `DOCK_TOKEN` of the backups; on a new
-machine, clone and fill `.env` first, and leave out the line that moves the
-files.
-
-```sh
-docker compose stop depot
-docker compose run --rm -T depot sh -c 'mkdir /data/before && mv /data/depot.sqlite* /data/before/'
-docker compose run --rm -T depot depot restore /data/depot.sqlite &&
-  docker compose up -d --wait
-```
-
-Without Docker, stop the service, then:
-
-```sh
-mkdir before
-mv my-depot.sqlite* before/
-uv run depot restore my-depot.sqlite && uv run depot serve
-```
-
-When the dock keeps the backups of several depots, the restore says so and
-lists them: run its line again with `--depot` and the name of yours. `--at`
-after the file's name takes the depot back to a change number or a UTC time.
-
-What was written after the last backup is not in the depot restored: it is in
-the folder `before`, whose depot, if it still opens, can be read with `DEPOT`
-set to its file. Remove that folder once you need nothing from it.
-
-### Update
-
-```sh
-git pull --recurse-submodules
 docker compose up -d --build --wait
 ```
 
-Add `--profile https` after `compose` when you use it. When the new version
-reads another format of depot, the service says so and does not start:
-`docker compose run --rm depot depot upgrade --check` says what the upgrade
-does, and `--yes` in place of `--check` does it.
+Compose starts PostgreSQL 17, RustFS (S3-compatible object storage), the stateless `depot` web service on `http://127.0.0.1:8000`, and `depot-worker` for background jobs, physical erasures, compaction, commit-sequence sealing, and counter aggregation. The production Docker image excludes `apsw`, SQLite code, and the one-shot v1-to-v2 transfer script.
+
+To enable HTTPS behind Caddy, set `DOMAIN` and `DEPOT_URL` in `.env` and run `docker compose --profile https up -d --build --wait`.
+
+## Running without Docker
+
+Running without Docker requires Python 3.14, [uv](https://docs.astral.sh/uv/), PostgreSQL 17, and [Bun](https://bun.sh) for building the browser interface.
+
+```sh
+uv sync
+cd ui && bun run build && cd ..
+export DEPOT_POSTGRES_DSN="postgresql://depot:secret@127.0.0.1:5432/depot"
+export DEPOT_IDENTITY_SECRET="$(openssl rand -hex 32)"
+export DEPOT_SEGMENT_BACKEND=local
+export DEPOT_SEGMENTS_DIR="$PWD/segments"
+uv run depot init --name my-depot --maintainer "Your name" --takedown-contact you@example.org
+uv run depot serve --host 127.0.0.1 --port 8000
+```
+
+Run the background worker in a second shell:
+
+```sh
+uv run depot worker
+```
+
+Run `uv run depot --help` for the full command list (`init`, `migrate`, `serve`, `worker`, `account contact`, `decision contact`, `jobs list`, `jobs cancel`, `snapshot new`, `snapshot list`, `snapshot freeze`, `pull`).
+
+## Migrating a v1 SQLite depot
+
+The one-shot transfer script lives at `tools/migrate_v1_to_v2.py`, outside the production image. Install the optional `migrate` extra on the operator machine to get `apsw`:
+
+```sh
+uv sync --extra migrate
+uv run python tools/migrate_v1_to_v2.py path/to/v1-depot.sqlite \
+  --pg-dsn "$DEPOT_POSTGRES_DSN" \
+  --identity-secret "$DEPOT_IDENTITY_SECRET" \
+  --backend local --segments-dir ./segments
+```
+
+The script opens the source SQLite file read-only. It packs content parts into immutable segments sorted by `export_key`. It converts each unique `(name, email)` pair from v1 decisions into an opaque `accounts` row and a private `account_links` row. Before exiting, it verifies row counts, snapshot digests, readable content parts, and that legacy emails do not appear in public tables.
+
+## Calling the HTTP API
+
+`openapi.yaml` describes the read-only `/v1/` routes and their limits, including `GET /v1/health` (204 with `Service-Version`). The `/v1/follow/*` endpoints expose the commit-ordered HTTP replication protocol, returning post-erasure state without `account_links`, `sessions`, or `email_otp_challenges`.
+
+The web interface uses `/api/` for session login, structured search, content writes, mass-update jobs (including the `partial` terminal state on cancellation), snapshots, and erasures.
 
 ## Settings
 
-Each comes from the environment, else from the `.env` file of the working
-folder. `.env.example` lists them all, with those of the containers.
-
-| Setting | What it says |
+| Variable | Purpose |
 | --- | --- |
-| `DEPOT` | the depot's file |
-| `DEPOT_URL` | the public address of the depot's web app |
-| `DEPOT_HOSTS` | the names a request may be sent to besides `localhost`, the loopback addresses and the host of `DEPOT_URL`, separated by commas: a request sent to another name is refused, so that no page of another site reaches the depot through your browser |
-| `DOCK`, `DOCK_TOKEN` | the address of a [wic-dock](https://github.com/Workers-Intelligence-Commons/wic-dock), and the token it knows the depot by: it keeps the backups and the models of the Translate button |
-| `DEPOT_REQUEST_SECONDS`, `DEPOT_REQUEST_BYTES`, `DEPOT_WORKER_BYTES`, `DEPOT_LISTING_BYTES`, `DEPOT_BODY_BYTES`, `DEPOT_CHOICE_SECONDS`, `DEPOT_WRITE_SECONDS`, `DEPOT_CONNECTIONS` | the limits of what a request takes |
+| `DEPOT_POSTGRES_DSN` | PostgreSQL 17 connection URI |
+| `DEPOT_IDENTITY_SECRET` | HMAC secret for hashing private `account_links.subject_hash` values |
+| `DEPOT_SEGMENT_BACKEND` | `s3` (default in Compose) or `local` |
+| `DEPOT_SEGMENTS_DIR` | Local directory when `DEPOT_SEGMENT_BACKEND=local` |
+| `DEPOT_S3_ENDPOINT`, `DEPOT_S3_BUCKET`, `DEPOT_S3_ACCESS_KEY`, `DEPOT_S3_SECRET_KEY`, `DEPOT_S3_REGION`, `DEPOT_S3_PREFIX` | S3-compatible bucket settings (versioning must stay disabled) |
+| `DEPOT_OIDC_ISSUER`, `DEPOT_OIDC_CLIENT_ID`, `DEPOT_OIDC_CLIENT_SECRET`, `DEPOT_OIDC_REDIRECT_URI` | Optional OIDC SSO login provider |
+| `DEPOT_SMTP_HOST`, `DEPOT_SMTP_PORT`, `DEPOT_SMTP_FROM`, `DEPOT_SMTP_USER`, `DEPOT_SMTP_PASSWORD`, `DEPOT_SMTP_STARTTLS` | Optional SMTP settings for 8-digit email OTP login |
+| `DEPOT_COOKIE_SECURE` | Sets `Secure` on session cookies (default `true`). Set it to `false` only for local plain HTTP. |
+| `DEPOT_URL`, `DEPOT_HOSTS` | Public URL and allowed `Host` header names |
+| `DEPOT_REQUEST_BYTES`, `DEPOT_MAX_JSON_VALUES`, `DEPOT_REQUEST_SECONDS` | Request body size, JSON value count, and timeout limits enforced on incoming HTTP requests |
+| `DEPOT_MIGRATIONS_DIR` | Override location of numbered `.sql` migration files |
+
+## Backups
+
+`wic-depot` does not include backup or restore commands. Operators back up PostgreSQL and the segment store with external tools. The depot writes new immutable objects before PostgreSQL commits pointers to them, and it deletes obsolete objects only after PostgreSQL commits the swap.
 
 ## Documents
 
-- [Requirements](docs/requirements.md): what every decision promises
-- [Licenses](docs/licenses.md): what a depot accepts, the rules, and who decides
-- [Conversations](docs/chat-format.md): how a conversation is recorded
-- [The module `depot.api`](docs/api.md)
-- [The public depot's web app](docs/web.md): how it is served
-- [Contributing](CONTRIBUTING.md): how to change the depot, and its tests
+- [Architecture](ARCHITECTURE.md): design of the PostgreSQL and immutable-segments engine
+- [Requirements](docs/requirements.md): rules every decision must satisfy
+- [Licenses](docs/licenses.md): accepted licenses and rules
+- [Conversations](docs/chat-format.md): JSON format for conversation items
+- [HTTP contract](docs/api.md): `/v1/` and `/v1/follow/*` routes and error codes
+- [Web service](docs/web.md): stateless FastAPI/Granian server, workers, and limits
+- [Contributing](CONTRIBUTING.md): development and commit sign-off rules
 
 ## License
 
-The code and the documents are under
-[AGPL-3.0-or-later](LICENSE). The monograms the pages show, which come from
-[wic-design-system](https://github.com/Workers-Intelligence-Commons/wic-design-system),
-are not: all rights on them are reserved. Whoever passes on the pages under
-another name replaces them. [Licenses](docs/licenses.md) lists what the depot
-is built from.
+Code and documentation are licensed under [AGPL-3.0-or-later](LICENSE). Monograms from [wic-design-system](https://github.com/Workers-Intelligence-Commons/wic-design-system) retain all rights, and you must replace them if you redistribute the web interface under another name.

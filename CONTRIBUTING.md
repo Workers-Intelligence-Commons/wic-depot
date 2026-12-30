@@ -15,21 +15,12 @@ have the right to submit the change under the project's license.
 
 ```sh
 bun install
-uv run pytest -n 4
+uv run --extra migrate --group browser playwright install --only-shell chromium
+uv run --extra migrate --group browser pytest -v
 ```
 
-This run leaves out three kinds of tests, each under its marker:
-
-```sh
-uv run pytest -n 4 -m long     # each step of each write cut one by one
-uv run pytest -m docker        # the images and the Compose files, with a Docker that runs
-uv run --group browser playwright install --only-shell chromium
-uv run --group browser pytest -m browser     # the pages in a headless Chromium
-```
-
-CI runs them all on every push and pull request, and
-`scripts/generate_dock_client.py --check`, which fails when the dock's client
-is not what the copy of its description gives.
+CI runs this test suite and builds both `Dockerfile` and `deploy/Dockerfile`
+on every push and pull request.
 
 The version is written once, in `pyproject.toml`; `openapi.yaml` repeats it,
 and a test holds it to that. A change to the routes that a caller of the

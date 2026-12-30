@@ -1,4 +1,4 @@
-# The tests, on every push and pull request, each kind in a job of its own.
+# The tests and container image builds, on every push and pull request.
 name: ci
 
 on:
@@ -19,41 +19,9 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
-      - run: uv run --locked pytest -n 4
+      - run: uv run --locked --extra migrate --group browser playwright install --with-deps --only-shell chromium
+      - run: uv run --locked --extra migrate --group browser pytest -v
 
-  # each step of each write cut one by one
-  long:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-      - run: uv run --locked pytest -n 4 -m long
-
-  # the dock's client is what the copy of its description gives
-  client:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-      - run: uv run --no-project scripts/generate_dock_client.py --check
-
-  # the pages in a real browser
-  browser:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: true
-      - uses: astral-sh/setup-uv@v6
-      - uses: oven-sh/setup-bun@v2
-      - run: bun install --frozen-lockfile
-      - run: uv run --locked --group browser playwright install --with-deps --only-shell chromium
-      - run: uv run --locked --group browser pytest -m browser
-
-  # the images and the Compose files, the public site's included
   docker:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -61,5 +29,5 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - uses: astral-sh/setup-uv@v6
-      - run: uv run --locked pytest -m docker
+      - run: docker build -f Dockerfile -t wic-depot-ci .
+      - run: docker build -f deploy/Dockerfile -t wic-depot-deploy-ci .

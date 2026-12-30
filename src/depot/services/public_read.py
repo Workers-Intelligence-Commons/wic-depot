@@ -1,0 +1,440 @@
+"""Read-only public /v1/ use-cases backing openapi.yaml HTTP routes."""
+
+import json
+from collections.abc import Sequence
+
+import psycopg
+from pyroaring import FrozenBitMap
+
+from ..domain import ids, pieces, quotes
+from ..domain.errors import Refused
+from ..domain.status import LONG as LONG_CHARS
+from ..ports.segment_store import SegmentStore
+from ..repositories import catalog as catalog_repo
+from ..repositories import changes as changes_repo
+from ..repositories import database as db_repo
+from ..repositories import erasures as erasures_repo
+from ..repositories.lookups import get_about, kind_names, owner_names, parse_entity_id
+from ..repositories.segment_reader import ContentReader
+from .snapshots import get_snapshot, get_snapshot_sets, list_snapshots, resolve_texts_at_bound
+
+
+
+def health_check(conn: psycopg.Connection) -> None:
+    """Verify PostgreSQL connectivity for /v1/health."""
+    db_repo.ping(conn)
+
+
+def format_snapshot(snap: dict) -> dict:
+    """Format a snapshot record according to openapi.yaml."""
+    return {
+        "id": snap["id"],
+        "owner": snap["owner"],
+        "name": snap["name"],
+        "change": snap["change_id"],
+        "at_change": snap["at_change_id"],
+        "made_at": snap["made_at"],
+        "origin": snap["origin"],
+        "note": snap["note"],
+        "texts": snap["texts"],
+        "characters": snap["characters"],
+        "bytes": snap["bytes"],
+        "digest": snap["digest"],
+        "summary": snap.get("summary") or {},
+    }
+
+
+def get_public_about(conn: psycopg.Connection) -> dict:
+    """Return /v1/about payload with latest change id."""
+    info = get_about(conn)
+    latest_change = changes_repo.latest_change_id(conn)
+    return {
+        "name": info["name"],
+        "maintainer": info["maintainer"],
+        "takedown_contact": info["takedown_contact"],
+        "upstream": info["upstream_url"],
+        "format": 2,
+        "revision": 1,
+        "change": latest_change,
+    }
+
+
+def list_public_snapshots(
+    conn: psycopg.Connection,
+    *,
+    owner: str | None = None,
+    name: str | None = None,
+    limit: int = 100,
+) -> list[dict]:
+    """Return newest-first formatted snapshots matching owner and optional name."""
+    depot_name = get_about(conn)["name"]
+    target_owner = depot_name if owner is None else owner
+    items = [s for s in list_snapshots(conn) if s["owner"] == target_owner]
+    if name is not None:
+        items = [s for s in items if s["name"] == name]
+    items.reverse()
+    return [format_snapshot(get_snapshot(conn, s["id"])) for s in items[:limit]]
+
+
+def get_public_snapshot(conn: psycopg.Connection, snapshot_id: str) -> dict:
+    """Return one formatted snapshot matching openapi.yaml."""
+    return format_snapshot(get_snapshot(conn, snapshot_id))
+
+
+def _listing_cache_key(snapshot_id: str) -> str:
+    return f"caches/listings/{snapshot_id}.json"
+
+
+def load_snapshot_entries(
+    conn: psycopg.Connection,
+    store: SegmentStore,
+    snapshot_id: str,
+) -> tuple[list[dict], int, int]:
+    """Load or build export_key-sorted listing entries cached in SegmentStore.
+
+    Always filters out texts removed whole by admitted erasures after loading.
+    """
+    cache_key = _listing_cache_key(snapshot_id)
+    if store.exists(cache_key):
+        cached = json.loads(store.read_range(cache_key, 0, store.size(cache_key)).decode("utf-8"))
+        entries = cached["entries"]
+        long_texts = int(cached["long_texts"])
+        total_pieces = int(cached["total_pieces"])
+    else:
+        sets = get_snapshot_sets(conn, snapshot_id)
+        o_id_by_name = {v: k for k, v in owner_names(conn).items()}
+        entries = []
+        long_texts = 0
+        total_pieces = 0
+        seen: set[tuple[str, int]] = set()
+
+        for _part_no, owner_name, bound, bm in sets:
+            owner_id = o_id_by_name[owner_name]
+            nums = [int(n) for n in bm if (owner_name, int(n)) not in seen]
+            for n in nums:
+                seen.add((owner_name, n))
+            for offset in range(0, len(nums), 5000):
+                batch = nums[offset : offset + 5000]
+                resolved = resolve_texts_at_bound(conn, owner_id, bound, batch)
+                for num in batch:
+                    item = resolved.get(num)
+                    if item is None:
+                        continue
+                    tid = item["id"]
+                    if item["kind"] == "plain" and item["content_length"] > LONG_CHARS:
+                        count = pieces.count(item["content_length"])
+                        long_texts += 1
+                        total_pieces += count
+                        for p_idx in range(count):
+                            p_name = pieces.name(tid, p_idx)
+                            ek = ids.export_key(p_name)
+                            share = item["content_bytes"] // count + (1 if p_idx < item["content_bytes"] % count else 0)
+                            entries.append(
+                                {
+                                    "key": str(ek),
+                                    "owner": owner_name,
+                                    "number": num,
+                                    "id": tid,
+                                    "piece": p_idx,
+                                    "name": p_name,
+                                    "revision": item["revision"],
+                                    "kind": item["kind"],
+                                    "tags": item["tags"],
+                                    "bytes": share,
+                                }
+                            )
+                    else:
+                        ek = ids.export_key(tid)
+                        entries.append(
+                            {
+                                "key": str(ek),
+                                "owner": owner_name,
+                                "number": num,
+                                "id": tid,
+                                "piece": None,
+                                "name": tid,
+                                "revision": item["revision"],
+                                "kind": item["kind"],
+                                "tags": item["tags"],
+                                "bytes": item["content_bytes"],
+                            }
+                        )
+
+        entries.sort(
+            key=lambda e: (int(e["key"]), e["owner"].encode(), e["number"], -1 if e["piece"] is None else e["piece"])
+        )
+        payload = json.dumps(
+            {"entries": entries, "long_texts": long_texts, "total_pieces": total_pieces}
+        ).encode("utf-8")
+        store.put(cache_key, payload)
+
+    removed_ids = erasures_repo.list_admitted_removed_ids(conn)
+    if removed_ids:
+        entries = [e for e in entries if e["id"] not in removed_ids]
+    return entries, long_texts, total_pieces
+
+
+def _place_of(entry: dict) -> list:
+    return [entry["key"], entry["owner"], entry["number"], -1 if entry["piece"] is None else entry["piece"]]
+
+
+def _place_key(place: Sequence) -> tuple:
+    return (int(place[0]), str(place[1]).encode(), int(place[2]), int(place[3]))
+
+
+def get_snapshot_listing_page(
+    conn: psycopg.Connection,
+    store: SegmentStore,
+    snapshot_id: str,
+    *,
+    after: Sequence | None = None,
+    limit: int = 4096,
+) -> dict:
+    """Return one cursor-paginated page of snapshot listing entries."""
+    after_key = None
+    if after is not None:
+        if len(after) != 4:
+            raise ValueError("after place must contain exactly 4 elements")
+        after_key = _place_key(after)
+
+    entries, _, _ = load_snapshot_entries(conn, store, snapshot_id)
+    if after_key is not None:
+        entries = [e for e in entries if _place_key(_place_of(e)) > after_key]
+    page = entries[:limit]
+    next_after = _place_of(page[-1]) if len(entries) > limit and page else None
+    return {"entries": page, "after": next_after}
+
+
+def get_snapshot_listing_size(conn: psycopg.Connection, store: SegmentStore, snapshot_id: str) -> dict:
+    """Return total entry, long-text, and piece counts for a snapshot listing."""
+    entries, long_texts, total_pieces = load_snapshot_entries(conn, store, snapshot_id)
+    return {
+        "entries": len(entries),
+        "long_texts": long_texts,
+        "pieces": total_pieces,
+        "piece_characters": LONG_CHARS,
+    }
+
+
+def get_snapshot_sample(
+    conn: psycopg.Connection,
+    store: SegmentStore,
+    snapshot_id: str,
+    points: int,
+) -> list[dict]:
+    """Return evenly sampled whole-text entries from a snapshot listing."""
+    entries, _, _ = load_snapshot_entries(conn, store, snapshot_id)
+    whole = [e for e in entries if e["piece"] is None]
+    if len(whole) <= points:
+        return whole
+    step = (len(whole) - 1) / (points - 1) if points > 1 else 0
+    idxs = sorted({round(i * step) for i in range(points)})
+    return [whole[i] for i in idxs]
+
+
+def get_snapshot_texts(conn: psycopg.Connection, snapshot_id: str, text_ids: Sequence[str]) -> dict[str, dict]:
+    """Return snapshot metadata for requested text IDs that belong to snapshot_id."""
+    sets = get_snapshot_sets(conn, snapshot_id)
+    o_id_by_name = {v: k for k, v in owner_names(conn).items()}
+    wanted_by_owner: dict[str, set[int]] = {}
+    for tid in text_ids:
+        oname = ids.owner(tid)
+        num = ids.number(tid)
+        if num is not None:
+            wanted_by_owner.setdefault(oname, set()).add(num)
+
+    out: dict[str, dict] = {}
+    for _part_no, owner_name, bound, bm in sets:
+        nums = [n for n in wanted_by_owner.get(owner_name, ()) if n in bm]
+        if not nums:
+            continue
+        resolved = resolve_texts_at_bound(conn, o_id_by_name[owner_name], bound, nums)
+        for _n, item in resolved.items():
+            out[item["id"]] = {
+                "revision": item["revision"],
+                "kind": item["kind"],
+                "tags": item["tags"],
+                "bytes": item["content_bytes"],
+            }
+    return out
+
+
+def get_snapshot_held(conn: psycopg.Connection, snapshot_id: str, text_ids: Sequence[str]) -> list[str]:
+    """Return the subset of text_ids held by snapshot_id."""
+    sets = get_snapshot_sets(conn, snapshot_id)
+    by_owner: dict[str, list[FrozenBitMap]] = {}
+    for _part_no, owner_name, _bound, bm in sets:
+        by_owner.setdefault(owner_name, []).append(bm)
+    held: list[str] = []
+    for tid in text_ids:
+        oname = ids.owner(tid)
+        num = ids.number(tid)
+        if num is None:
+            continue
+        if any(num in bm for bm in by_owner.get(oname, ())):
+            held.append(tid)
+    return held
+
+
+def load_content_bytes(
+    conn: psycopg.Connection,
+    reader: ContentReader,
+    text_id: str,
+    revision: int,
+) -> tuple[str, int, bytes]:
+    """Load (kind_name, char_length, raw_utf8_bytes) for one text revision."""
+    owner_id, text_num = parse_entity_id(conn, text_id)
+    kind_name, char_len, parts_json = catalog_repo.load_content_version_parts(
+        conn, owner_id, text_num, revision, text_id
+    )
+    if not parts_json:
+        return kind_name, char_len, b""
+    part_keys = [(owner_id, text_num, bytes.fromhex(p["hash"])) for p in parts_json]
+    raw_map = reader.read_batch(conn, part_keys)
+    return kind_name, char_len, b"".join(raw_map[k] for k in part_keys)
+
+
+def read_text_content(
+    conn: psycopg.Connection,
+    reader: ContentReader,
+    text_id: str,
+    revision: int,
+    *,
+    piece: int | None = None,
+    start: int | None = None,
+    end: int | None = None,
+) -> bytes:
+    """Read a whole revision, a single piece, or a character range of a text."""
+    _kind, _char_len, raw = load_content_bytes(conn, reader, text_id, revision)
+    if piece is not None:
+        decoded = raw.decode("utf-8")
+        if piece >= pieces.count(len(decoded)):
+            raise LookupError(f"piece {piece} not found for {text_id}")
+        return pieces.read(decoded, piece).encode("utf-8")
+    if start is not None and end is not None:
+        return raw.decode("utf-8")[start:end].encode("utf-8")
+    return raw
+
+
+def read_contents_batch(
+    conn: psycopg.Connection,
+    reader: ContentReader,
+    asked: Sequence[tuple[str, int, int | None]],
+) -> bytes:
+    """Return length-prefixed raw bytes for a batch of (text_id, revision, piece) requests."""
+    chunks: list[bytes] = []
+    for text_id, revision, piece in asked:
+        _kind, _char_len, raw = load_content_bytes(conn, reader, text_id, revision)
+        if piece is not None:
+            decoded = raw.decode("utf-8")
+            if piece >= pieces.count(len(decoded)):
+                raise LookupError(f"piece {piece} not found for {text_id}")
+            raw = pieces.read(decoded, piece).encode("utf-8")
+        chunks.append(f"{len(raw)}\n".encode("ascii"))
+        chunks.append(raw)
+    return b"".join(chunks)
+
+
+def find_matches(
+    conn: psycopg.Connection,
+    reader: ContentReader,
+    asked: Sequence[tuple[str, int, list[dict], bool]],
+) -> list[list[list[int] | None]]:
+    """Locate unique quote selector matches and optional piece indices."""
+    results: list[list[list[int] | None]] = []
+    for text_id, revision, sel_dicts, pieced in asked:
+        _kind, _char_len, raw = load_content_bytes(conn, reader, text_id, revision)
+        doc = raw.decode("utf-8")
+        found_lists = quotes.find_each(doc, sel_dicts, most=2)
+        row_out: list[list[int] | None] = []
+        for sel, places in zip(sel_dicts, found_lists):
+            if len(places) != 1:
+                row_out.append(None)
+            elif not pieced:
+                row_out.append([])
+            else:
+                at = places[0]
+                row_out.append(pieces.holding(doc, at, at + len(sel["exact"])))
+        results.append(row_out)
+    return results
+
+
+def find_quotes(
+    conn: psycopg.Connection,
+    reader: ContentReader,
+    asked: Sequence[tuple[str, int]],
+) -> list[list[str]]:
+    """Return quoted source text IDs for each requested (text_id, revision)."""
+    out: list[list[str]] = []
+    for text_id, revision in asked:
+        kind_name, _char_len, raw = load_content_bytes(conn, reader, text_id, revision)
+        if kind_name != "conversation":
+            out.append([])
+        else:
+            out.append(quotes.quoted(json.loads(raw.decode("utf-8"))))
+    return out
+
+
+def find_credits(
+    conn: psycopg.Connection,
+    asked: Sequence[tuple[str, int]],
+) -> list[dict]:
+    """Return public credit metadata and scores for each requested (text_id, revision)."""
+    k_names = kind_names(conn)
+    tag_names, lic_codes = catalog_repo.load_credits_lookup_maps(conn)
+    out: list[dict] = []
+    for text_id, revision in asked:
+        oid, tnum = parse_entity_id(conn, text_id)
+        kind_id, title, authors, address, lic_ids, tag_ids, notice_id, score_rows = (
+            catalog_repo.load_text_credit_row(conn, oid, tnum, revision, text_id)
+        )
+        scores = [
+            {"name": sname, "value": float(val), "content_version": int(cver)}
+            for sname, val, cver in score_rows
+        ]
+        out.append(
+            {
+                "kind": k_names[int(kind_id)],
+                "title": title,
+                "authors": authors,
+                "address": address,
+                "licenses": sorted(lic_codes[int(lid)] for lid in lic_ids),
+                "tags": sorted(tag_names[int(tid)] for tid in tag_ids),
+                "notice": None if notice_id is None else str(int(notice_id)),
+                "scores": scores,
+            }
+        )
+    return out
+
+
+def find_licenses(conn: psycopg.Connection, codes: Sequence[str]) -> list[dict]:
+    """Return license payloads for existing codes in requested order."""
+    by_code = catalog_repo.load_licenses_by_codes(conn, codes)
+    return [by_code[c] for c in codes if c in by_code]
+
+
+def find_notices(conn: psycopg.Connection, raw_ids: Sequence[str]) -> list[dict]:
+    """Return notice payloads for existing numeric ids in requested order."""
+    num_ids = [int(raw_id) for raw_id in raw_ids if raw_id.isdigit()]
+    by_id = catalog_repo.load_notices_by_ids(conn, num_ids)
+    return [{"id": raw_id, "text": by_id[raw_id]} for raw_id in raw_ids if raw_id in by_id]
+
+
+def list_public_erasures(conn: psycopg.Connection, *, since: int = 0) -> dict:
+    """Return admitted erasures strictly after monotonic admitted_seq."""
+    if since < 0:
+        raise Refused("since must be >= 0")
+    owners = owner_names(conn)
+    rows = erasures_repo.list_admitted_erasures_since(conn, since)
+    mark = int(rows[-1][0]) if rows else since
+    erasures_out = []
+    for _seq, oid, e_num, chg_id, needles, removed_texts in rows:
+        touched = sorted({n["text"] for n in (needles or [])} | set(removed_texts or []))
+        erasures_out.append(
+            {
+                "id": ids.make(owners[int(oid)], int(e_num)),
+                "change": int(chg_id),
+                "texts": touched,
+            }
+        )
+    return {"mark": mark, "erasures": erasures_out}

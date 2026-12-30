@@ -1,37 +1,26 @@
 # Requirements
 
-Every decision in a depot carries a declaration: a legal name, a contact
-email, and a confirmation that the person read this page, accepts it, and
-that what they submit meets it. The declaration is public and nobody
-checks it. It is a promise made under that name.
+Every decision in a v2 depot is attached to a verified opaque account created through OpenID Connect or an 8-digit email one-time code. Public tables, API responses, snapshots, and `follow` feeds show only the numeric `account_id`. Your verified contact stays in the instance-local private table `account_links` so maintainers can reach you from the command line if a legal or factual issue arises.
 
-## Who declares
+## Who decides
 
-You are a real person, and the name you give is your legal name. The email
-reaches you. You act in good faith: you do not add data, decide, report
-problems or ask for erasures to disrupt a depot, mislead its readers or
-harass anyone. A decision says what you found after checking, never a
-guess.
+You are a real person with a verified login method that reaches you. You act in good faith. You do not add data, decide, report problems, or ask for erasures to disrupt a depot, mislead its readers, or harass anyone. A decision states what you checked.
 
 ## What you add or admit
 
-- Its licenses are on the allowed list, and you read them yourself
-  ([licenses.md](licenses.md), "What the corpus accepts").
-- It follows every rule of [licenses.md](licenses.md), "Rules".
-- Its notice holds the copyright line and NOTICE content its license asks
-  to keep, or the proof that it is in the public domain.
-- Its owner has not refused AI training.
-- It is not made of personal data.
-- It is not output of another company's language model: a model learns
-  nothing here from another one's answers, whatever license they come under.
-- When you are unsure, it stays under review.
+- Every license is on the allowed list, and you read it yourself ([licenses.md](licenses.md), "What the corpus accepts").
+- The item follows every rule of [licenses.md](licenses.md), "Rules".
+- The notice carries the copyright line and NOTICE text required by the license, or the reason the work is in the public domain.
+- The owner has not refused AI training.
+- The item is not made of personal data.
+- The item is not output from another company's language model.
+
+When you are unsure, keep the item under review.
 
 ## Admitting is human
 
-A program or an AI assistant may add data, query a depot and build
-corpora for you. Admitting or refusing is your own decision, and the
-declaration on it is yours.
+A program or an AI assistant may add data, search a depot, and build corpora. Only a human with a verified account may admit or refuse content.
 
 ## Erasure requests
 
-A request names its passages by place and gives its real reason.
+A request gives the reason for removal and names the target by text ID, content version, optional JSON Pointer field, and either character offsets or the whole text.

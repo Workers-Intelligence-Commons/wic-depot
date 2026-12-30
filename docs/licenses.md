@@ -11,35 +11,59 @@ AGPL-3.0-or-later.
 
 | Package | Version | License |
 | --- | --- | --- |
+| annotated-doc | 0.0.7 | MIT |
+| annotated-types | 0.9.0 | MIT |
 | anyio | 4.16.0 | MIT |
-| apsw | 3.54.1.0 | any OSI-approved license, at the user's choice (its metadata: any-OSI); its compiled part includes SQLite (public domain) |
+| apsw | 3.54.1.0 | any-OSI (optional `migrate` extra only; excluded from Docker image); includes SQLite (public domain) |
 | attrs | 26.1.0 | MIT |
-| colorama | 0.4.6 | BSD-3-Clause |
+| boto3 | 1.45.10 | Apache-2.0 |
+| botocore | 1.45.10 | Apache-2.0 |
+| certifi | 2026.11.20 | MPL-2.0 |
+| cffi | 2.1.1 | MIT-0 |
+| click | 8.5.1 | BSD-3-Clause |
+| colorama | 0.4.6 | BSD-3-Clause (Windows only) |
+| cryptography | 51.0.1 | Apache-2.0 OR BSD-3-Clause |
 | execnet | 2.1.2 | MIT |
+| fastapi | 0.170.7 | MIT |
+| granian | 3.0.0 | BSD-3-Clause |
 | greenlet | 3.5.6 | MIT AND PSF-2.0 |
 | h11 | 0.16.0 | MIT |
-| httpcore2 | 2.18.3 | BSD-3-Clause |
-| httpx2 | 2.18.3 | BSD-3-Clause |
-| httpx2-jsfetch | 1.0 | BSD-3-Clause |
-| hypothesis | 6.179.0 | MPL-2.0, whose section 3.3 lets it be combined with AGPL-3.0-or-later code; the tests run it, and nothing ships it |
+| httpcore | 1.0.9 | BSD-3-Clause |
+| httpx | 0.29.0 | BSD-3-Clause |
+| hypothesis | 6.179.0 | MPL-2.0 (tests only; section 3.3 allows combining with AGPL-3.0-or-later) |
 | idna | 3.20 | BSD-3-Clause |
 | iniconfig | 2.3.1 | MIT |
+| jmespath | 1.1.0 | MIT |
 | jsonschema | 4.26.0 | MIT |
 | jsonschema-specifications | 2025.9.1 | MIT |
 | numpy | 2.5.4 | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 |
+| opentelemetry-api | 1.46.2 | Apache-2.0 |
 | packaging | 26.3 | Apache-2.0 OR BSD-2-Clause |
-| playwright | 1.66.1 | Apache-2.0; its driver includes Node.js (MIT) and the packages of its `ThirdPartyNotices.txt`; the browser tests run it, and nothing ships it |
+| playwright | 1.66.1 | Apache-2.0 (browser tests only) |
 | pluggy | 1.6.0 | MIT |
+| psycopg | 3.3.11 | LGPL-3.0-only |
+| psycopg-binary | 3.3.11 | LGPL-3.0-only |
+| psycopg-pool | 3.3.4 | LGPL-3.0-only |
+| pyarrow | 27.0.0 | Apache-2.0 |
+| pycparser | 3.12 | BSD-3-Clause |
+| pydantic | 2.14.4 | MIT |
+| pydantic-core | 2.50.5 | MIT |
 | pygments | 2.21.0 | BSD-2-Clause |
-| pyroaring | 1.2.0 | MIT; its compiled part includes CRoaring (Apache-2.0 OR MIT) |
+| pyjwt | 2.15.1 | MIT |
+| pyroaring | 1.2.0 | MIT (includes CRoaring under Apache-2.0 OR MIT) |
 | pytest | 9.1.1 | MIT |
 | pytest-xdist | 3.8.0 | MIT |
+| python-dateutil | 4.0.0 | BSD-3-Clause |
 | pyyaml | 6.0.3 | MIT |
 | referencing | 0.37.0 | MIT |
 | rpds-py | 2026.9.1 | MIT |
+| s3transfer | 0.19.5 | Apache-2.0 |
 | sortedcontainers | 2.4.0 | Apache-2.0 |
-| truststore | 0.10.5 | MIT |
+| starlette | 1.11.2 | BSD-3-Clause |
 | typing-extensions | 4.16.0 | PSF-2.0 |
+| typing-inspection | 0.4.5 | MIT |
+| tzdata | 2026.6 | Apache-2.0 |
+| urllib3 | 2.8.1 | MIT |
 
 ### The public depot web app's images (`deploy/`)
 
@@ -54,10 +78,11 @@ table checked again.
 
 | Part | Version | License | Role |
 | --- | --- | --- | --- |
-| python (Docker's official image, Debian trixie slim) | 3.14 | PSF-2.0 for Python; each Debian package its own license | the app's base image |
+| python (Docker's official image, Debian trixie slim) | 3.14 | PSF-2.0 for Python; each Debian package its own license | the app and worker base image |
 | oven/bun (Bun's official image, its `bun` command) | 1.4.4 | MIT for Bun; it links JavaScriptCore and parts of WebKit under LGPL-2.0, and other libraries under their own licenses (its `LICENSE.md`) | builds the interface |
-| uv | 0.13.5 | MIT OR Apache-2.0 | installs the libraries |
-| build-essential (Debian package) | trixie | its compilers GPL-3.0-or-later | builds a library that has no wheel for the image |
+| ghcr.io/astral-sh/uv (uv's official image, on Debian trixie slim with Python) | python3.14-trixie-slim | MIT OR Apache-2.0 for uv; PSF-2.0 for Python; each Debian package its own license | installs the libraries, in the stage that builds |
+| postgres (Docker's official image, Alpine Linux) | 17-alpine | PostgreSQL License; each Alpine package its own license | stores depot metadata and job queues |
+| rustfs/rustfs | pinned by digest | Apache-2.0 | S3-compatible immutable segment store |
 | nginx (Docker's official image, Debian trixie) | 1.30.6 | BSD-2-Clause for nginx; each Debian package its own license | the reverse proxy |
 | certbot/certbot (Certbot's official image, Alpine Linux) | 5.10.0 | Apache-2.0 for Certbot; each Alpine package its own license | gets and renews the Let's Encrypt certificate |
 
@@ -69,6 +94,8 @@ these. Whoever runs it builds it, and nobody distributes it.
 | Part | Version | License | Role |
 | --- | --- | --- | --- |
 | ghcr.io/astral-sh/uv (uv's official image, on Debian trixie slim with Python) | python3.14-trixie-slim | MIT OR Apache-2.0 for uv; PSF-2.0 for Python; each Debian package its own license | installs the libraries, in the stage that builds |
+| postgres (Docker's official image, Alpine Linux) | 17-alpine | PostgreSQL License; each Alpine package its own license | stores depot metadata and job queues |
+| rustfs/rustfs | pinned by digest | Apache-2.0 | S3-compatible immutable segment store |
 | caddy (Docker's official image, Alpine Linux) | 2.10 | Apache-2.0 for Caddy; each Alpine package its own license | HTTPS in front of the depot, with the profile `https`; it runs unmodified |
 
 The browser tests run the headless Chromium that Playwright downloads
@@ -76,25 +103,13 @@ The browser tests run the headless Chromium that Playwright downloads
 
 ### The web interface (`bun.lock`)
 
-Bun installs these when `depot web` builds its interface. The root
+Bun installs these when building the web interface. The root
 `package.json` makes one workspace of the interface (`ui`) and the
 packages of the organization's design system, a git submodule at
 `vendor/wic-design-system` pinned to commit 99ca81f. React, React DOM,
-scheduler, the CodeMirror packages with what they use, and the design
-system's tokens, fonts and components end up in the built files the
-browser loads; the others build them. lightningcss's
+scheduler, and the design system's tokens, fonts and components end up in
+the built files the browser loads; the others build them. lightningcss's
 MPL-2.0 names the AGPL as a Secondary License (its section 1.12).
-bergamot-translator's worker and WebAssembly are copied unchanged into the
-built files, under their own MPL-2.0. So is Firefox's language detector,
-CLD2 compiled to asm.js, which is not a package: the repository holds a
-copy of it in `ui/vendor/cld2/`, with its Apache-2.0 license and
-the Firefox commit it comes from.
-
-The translation models that the Texts page uses are Mozilla's, under
-MPL-2.0. This repository does not hold or distribute them: `depot web` fetches each
-file from Mozilla the first time a page asks for it and keeps it on the
-dock. A translation is shown only and never saved, so no output of these
-models enters the data or the training.
 
 The design system's NOTICE gives three licenses. Its tokens, components and
 brand book are under AGPL-3.0-or-later. Its fonts, in
@@ -111,21 +126,6 @@ through Mark, so its built files hold that drawing.
 | react | 19.3.1 | MIT | in the built files |
 | react-dom | 19.3.1 | MIT | in the built files |
 | scheduler | 0.28.0 | MIT | in the built files, through react-dom |
-| @codemirror/state | 6.7.6 | MIT | in the built files (the text editor) |
-| @codemirror/view | 6.43.15 | MIT | in the built files (the text editor) |
-| @codemirror/commands | 6.11.1 | MIT | in the built files (the text editor's keys and undo) |
-| @codemirror/search | 6.7.2 | MIT | in the built files (the text editor's find and replace) |
-| @codemirror/language | 6.13.1 | MIT | through @codemirror/commands |
-| @codemirror/streamparser | 6.0.0 | MIT | through @codemirror/language |
-| @lezer/common | 1.5.5 | MIT | through @codemirror/commands |
-| @lezer/highlight | 1.2.5 | MIT | through @codemirror/language |
-| @lezer/lr | 1.4.12 | MIT | through @codemirror/language |
-| @marijn/find-cluster-break | 1.0.4 | MIT | through @codemirror/state |
-| crelt | 1.0.7 | MIT | through @codemirror/view and @codemirror/search |
-| style-mod | 4.1.4 | MIT | through @codemirror/view |
-| w3c-keyname | 2.2.8 | MIT | through @codemirror/view |
-| @browsermt/bergamot-translator | 0.4.9 | MPL-2.0 | in the built files, unchanged (the Texts page's translation engine) |
-| CLD2, as Firefox builds it | Firefox commit 7557821 | Apache-2.0 | `ui/vendor/cld2/`, in the built files, unchanged (the Texts page's language detector) |
 | vite | 8.3.6 | MIT | builds the interface |
 | rolldown | 1.2.16 | MIT | through vite |
 | @rolldown/binding-* | 1.2.16 | MIT | one per platform (15), through rolldown |

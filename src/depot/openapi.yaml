@@ -387,6 +387,100 @@ paths:
                   mark: {type: integer, minimum: 0}
                   erasures: {type: array, items: {$ref: "#/components/schemas/Erasure"}}
         default: {$ref: "#/components/responses/Problem"}
+  /v1/follow/head:
+    get:
+      summary: Read-only head of the commit-ordered follow stream
+      description: Returns the depot name, follow format version, highest sealed commit_seq, and latest change id without mutating state.
+      responses:
+        "200":
+          description: Follow stream head
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name, format, commit_seq, latest_change_id]
+                properties:
+                  name: {type: string}
+                  format: {type: integer}
+                  commit_seq: {type: integer, minimum: 0}
+                  latest_change_id: {type: integer, minimum: 0}
+        default: {$ref: "#/components/responses/Problem"}
+  /v1/follow/changes:
+    post:
+      summary: Read sealed changes strictly after since_seq in commit_seq order
+      description: Returns post-erasure state only. Never includes account_links, sessions, or OTP challenges.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                since_seq: {type: integer, minimum: 0, default: 0}
+                limit: {type: integer, minimum: 1, maximum: 1000, default: 200}
+      responses:
+        "200":
+          description: Sealed change batch
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events, next_seq, has_more]
+                properties:
+                  events: {type: array, items: {type: object, additionalProperties: true}}
+                  next_seq: {type: integer, minimum: 0}
+                  has_more: {type: boolean}
+                  licenses: {type: array, items: {type: object, additionalProperties: true}}
+                  kinds: {type: array, items: {type: object, additionalProperties: true}}
+                  accounts: {type: array, items: {type: object, additionalProperties: true}}
+                  notices: {type: array, items: {type: object, additionalProperties: true}}
+                  decisions: {type: array, items: {type: object, additionalProperties: true}}
+                  texts: {type: array, items: {type: object, additionalProperties: true}}
+                  content_versions: {type: array, items: {type: object, additionalProperties: true}}
+                  erasures: {type: array, items: {type: object, additionalProperties: true}}
+                  snapshots: {type: array, items: {type: object, additionalProperties: true}}
+        default: {$ref: "#/components/responses/Problem"}
+  /v1/follow/parts:
+    post:
+      summary: Fetch raw content parts by (text_id, sha256_hex)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [keys]
+              additionalProperties: false
+              properties:
+                keys:
+                  type: array
+                  maxItems: 4096
+                  items:
+                    type: array
+                    minItems: 2
+                    maxItems: 2
+                    items: {type: string}
+      responses:
+        "200":
+          description: Requested content parts (base64 data or missing flag)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [parts]
+                properties:
+                  parts:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, hash]
+                      properties:
+                        id: {type: string}
+                        hash: {type: string}
+                        data_b64: {type: string}
+                        missing: {type: boolean}
+        default: {$ref: "#/components/responses/Problem"}
 components:
   parameters:
     Snapshot:
