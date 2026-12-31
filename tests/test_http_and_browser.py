@@ -352,6 +352,10 @@ def test_playwright_ui_login_search_and_partial_job(pg_dsn, pg_pool, tmp_path):
 
     from playwright.sync_api import sync_playwright
 
+    from depot import ui_build
+
+    ui_build.built()
+
     seg_dir = tmp_path / "segs"
     seg_dir.mkdir()
     otp_file = tmp_path / "otp_codes.jsonl"
