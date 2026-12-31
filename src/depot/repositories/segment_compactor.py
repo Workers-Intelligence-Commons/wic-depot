@@ -19,6 +19,10 @@ class _CompactionRace(Exception):
     """Raised when a concurrent erasure deleted a part during segment upload."""
 
 
+class _DuplicateDedicatedPart(Exception):
+    """Raised when a concurrent write inserted the same dedicated part first."""
+
+
 def stage_part(
     cur: psycopg.Cursor,
     *,
@@ -107,43 +111,77 @@ def write_dedicated_segment(
     dict_id: int | None = None,
     raw_bytes: int | None = None,
     raw_sha256: bytes | None = None,
+    uploaded_keys: list[str] | None = None,
 ) -> tuple[bytes, int, int]:
     """Write a large media part directly into its own immutable segment.
 
     Follows fixed write order: put the segment in SegmentStore before committing
-    PostgreSQL pointers. Returns (raw_sha256, raw_bytes, segment_id).
+    PostgreSQL pointers. Deduplicates before upload and cleans up on conflict.
+    Returns (raw_sha256, raw_bytes, segment_id).
     """
     if codec not in ("none", "zstd"):
         raise ValueError(f"unsupported codec: {codec!r}")
     sha = raw_sha256 if raw_sha256 is not None else hashlib.sha256(data).digest()
     raw_len = raw_bytes if raw_bytes is not None else len(data)
+
+    existing = conn.execute(
+        """
+        SELECT segment_id, raw_bytes FROM content_locations
+        WHERE owner_id = %s AND text_num = %s AND sha256 = %s
+        """,
+        (owner_id, text_num, sha),
+    ).fetchone()
+    if existing is not None and existing[0] is not None:
+        return sha, int(existing[1]), int(existing[0])
+
     object_key = f"segments/dedicated/{uuid.uuid4().hex}.pack"
     stored = store.put(object_key, data)
 
-    with conn.transaction():
-        seg_row = conn.execute(
-            """
-            INSERT INTO segments (
-                object_key, level, min_export_key, max_export_key,
-                byte_size, part_count, sha256, dedicated, state
+    try:
+        with conn.transaction():
+            seg_row = conn.execute(
+                """
+                INSERT INTO segments (
+                    object_key, level, min_export_key, max_export_key,
+                    byte_size, part_count, sha256, dedicated, state
+                )
+                VALUES (%s, 0, %s, %s, %s, 1, %s, TRUE, 'active')
+                RETURNING id
+                """,
+                (stored.key, export_key, export_key, stored.byte_size, stored.sha256),
+            ).fetchone()
+            segment_id = int(seg_row[0])
+            res = conn.execute(
+                """
+                INSERT INTO content_locations (
+                    owner_id, text_num, sha256, export_key, storage, staging_id,
+                    segment_id, byte_offset, byte_length, raw_bytes, codec, dict_id
+                )
+                VALUES (%s, %s, %s, %s, 'segment', NULL, %s, 0, %s, %s, %s, %s)
+                ON CONFLICT (owner_id, text_num, sha256) DO NOTHING
+                """,
+                (owner_id, text_num, sha, export_key, segment_id, stored.byte_size, raw_len, codec, dict_id),
             )
-            VALUES (%s, 0, %s, %s, %s, 1, %s, TRUE, 'active')
-            RETURNING id
+            if int(res.rowcount or 0) == 0:
+                raise _DuplicateDedicatedPart()
+    except _DuplicateDedicatedPart:
+        store.delete(stored.key)
+        winner = conn.execute(
+            """
+            SELECT segment_id, raw_bytes FROM content_locations
+            WHERE owner_id = %s AND text_num = %s AND sha256 = %s
             """,
-            (stored.key, export_key, export_key, stored.byte_size, stored.sha256),
+            (owner_id, text_num, sha),
         ).fetchone()
-        segment_id = int(seg_row[0])
-        conn.execute(
-            """
-            INSERT INTO content_locations (
-                owner_id, text_num, sha256, export_key, storage, staging_id,
-                segment_id, byte_offset, byte_length, raw_bytes, codec, dict_id
-            )
-            VALUES (%s, %s, %s, %s, 'segment', NULL, %s, 0, %s, %s, %s, %s)
-            ON CONFLICT (owner_id, text_num, sha256) DO NOTHING
-            """,
-            (owner_id, text_num, sha, export_key, segment_id, stored.byte_size, raw_len, codec, dict_id),
-        )
+        if winner is None:
+            raise
+        return sha, int(winner[1]), int(winner[0] or 0)
+    except BaseException:
+        store.delete(stored.key)
+        raise
+
+    if uploaded_keys is not None:
+        uploaded_keys.append(stored.key)
     return sha, raw_len, segment_id
 
 
@@ -161,25 +199,28 @@ def compact_staging(
     updating content_locations and deleting compacted staging rows in PostgreSQL.
     Returns the IDs of newly created segments.
     """
-    rows = conn.execute(
-        """
-        SELECT id, owner_id, text_num, export_key, sha256, payload
-        FROM content_staging
-        ORDER BY export_key, owner_id, text_num, sha256
-        """
-    ).fetchall()
-    if not rows:
+    total_pending = int(
+        conn.execute("SELECT COALESCE(SUM(octet_length(payload)), 0) FROM content_staging").fetchone()[0]
+    )
+    if total_pending < min_bytes:
         return []
 
-    total_pending = sum(len(r[5]) for r in rows)
-    if total_pending < min_bytes:
+    meta_rows = conn.execute(
+        """
+        SELECT id, owner_id, text_num, export_key, sha256, octet_length(payload)
+        FROM content_staging
+        ORDER BY export_key, owner_id, text_num, sha256
+        LIMIT 50000
+        """
+    ).fetchall()
+    if not meta_rows:
         return []
 
     batches: list[list[tuple]] = []
     current: list[tuple] = []
     current_size = 0
-    for row in rows:
-        payload_len = len(row[5])
+    for row in meta_rows:
+        payload_len = int(row[5])
         if current and (current_size + payload_len > max_bytes or current_size >= target_bytes):
             batches.append(current)
             current = []
@@ -191,10 +232,20 @@ def compact_staging(
 
     created_ids: list[int] = []
     for batch in batches:
+        staging_ids = [int(r[0]) for r in batch]
+        payload_by_id = {
+            int(sid): bytes(pl)
+            for sid, pl in conn.execute(
+                "SELECT id, payload FROM content_staging WHERE id = ANY(%s)",
+                (staging_ids,),
+            ).fetchall()
+        }
+        if len(payload_by_id) != len(batch):
+            continue
         buf = bytearray()
         entries = []
-        for staging_id, owner_id, text_num, export_key, sha256, payload in batch:
-            raw_payload = bytes(payload)
+        for staging_id, owner_id, text_num, export_key, sha256, _plen in batch:
+            raw_payload = payload_by_id[int(staging_id)]
             offset = len(buf)
             buf.extend(raw_payload)
             entries.append((int(staging_id), int(owner_id), int(text_num), bytes(sha256), offset, len(raw_payload)))
@@ -256,6 +307,7 @@ def merge_l0_segments(
     store: SegmentStore,
     *,
     min_l0_count: int = 16,
+    max_l0_per_merge: int = 32,
     target_bytes: int = DEFAULT_TARGET_BYTES,
     max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> list[int]:
@@ -272,7 +324,9 @@ def merge_l0_segments(
             FROM segments
             WHERE level = 0 AND state = 'active' AND NOT dedicated
             ORDER BY id
-            """
+            LIMIT %s
+            """,
+            (max_l0_per_merge,),
         ).fetchall()
         if len(old_segs) < min_l0_count:
             return []
@@ -289,33 +343,6 @@ def merge_l0_segments(
             (old_ids,),
         ).fetchall()
 
-    # Coalesce reads per old L0 segment to avoid tiny random reads during merge.
-    by_seg: dict[int, list[tuple[int, int, tuple[int, int, bytes]]]] = defaultdict(list)
-    for owner_id, text_num, sha256, _export_key, seg_id, offset, length in loc_rows:
-        by_seg[int(seg_id)].append((int(offset), int(length), (int(owner_id), int(text_num), bytes(sha256))))
-
-    raw_parts: dict[tuple[int, int, bytes], bytes] = {}
-    for seg_id, items in by_seg.items():
-        items.sort(key=lambda item: item[0])
-        object_key = old_keys[seg_id]
-        span_start = items[0][0]
-        span_end = items[0][0] + items[0][1]
-        span_items = [items[0]]
-        for item in items[1:]:
-            offset, length, _ = item
-            if offset - span_end <= DEFAULT_MERGE_GAP and (offset + length - span_start) <= DEFAULT_MAX_COALESCED:
-                span_items.append(item)
-                span_end = max(span_end, offset + length)
-            else:
-                blob = store.read_range(object_key, span_start, span_end - span_start)
-                for off, ln, pk in span_items:
-                    raw_parts[pk] = blob[off - span_start : off - span_start + ln]
-                span_start, span_end = offset, offset + length
-                span_items = [item]
-        blob = store.read_range(object_key, span_start, span_end - span_start)
-        for off, ln, pk in span_items:
-            raw_parts[pk] = blob[off - span_start : off - span_start + ln]
-
     # Build L1 segment batches sorted strictly by export_key.
     batches: list[list[tuple]] = []
     current: list[tuple] = []
@@ -331,8 +358,35 @@ def merge_l0_segments(
     if current:
         batches.append(current)
 
+    # Read and coalesce only the byte ranges required for each L1 output batch.
     uploaded: list[tuple[int, int, object, list[tuple[int, int, bytes, int, int]]]] = []
     for batch in batches:
+        by_seg: dict[int, list[tuple[int, int, tuple[int, int, bytes]]]] = defaultdict(list)
+        for owner_id, text_num, sha256, _export_key, seg_id, offset, length in batch:
+            by_seg[int(seg_id)].append((int(offset), int(length), (int(owner_id), int(text_num), bytes(sha256))))
+
+        raw_parts: dict[tuple[int, int, bytes], bytes] = {}
+        for seg_id, items in by_seg.items():
+            items.sort(key=lambda item: item[0])
+            object_key = old_keys[seg_id]
+            span_start = items[0][0]
+            span_end = items[0][0] + items[0][1]
+            span_items = [items[0]]
+            for item in items[1:]:
+                offset, length, _ = item
+                if offset - span_end <= DEFAULT_MERGE_GAP and (offset + length - span_start) <= DEFAULT_MAX_COALESCED:
+                    span_items.append(item)
+                    span_end = max(span_end, offset + length)
+                else:
+                    blob = store.read_range(object_key, span_start, span_end - span_start)
+                    for off, ln, pk in span_items:
+                        raw_parts[pk] = blob[off - span_start : off - span_start + ln]
+                    span_start, span_end = offset, offset + length
+                    span_items = [item]
+            blob = store.read_range(object_key, span_start, span_end - span_start)
+            for off, ln, pk in span_items:
+                raw_parts[pk] = blob[off - span_start : off - span_start + ln]
+
         buf = bytearray()
         entries = []
         for owner_id, text_num, sha256, _export_key, _old_seg_id, _old_off, _old_len in batch:

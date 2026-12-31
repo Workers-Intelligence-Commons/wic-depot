@@ -7,17 +7,69 @@ import psycopg
 from pyroaring import BitMap
 
 
+from .lookups import next_id
+
+
 def list_admitted_removed_ids(conn: psycopg.Connection) -> set[str]:
     """Return all text IDs removed whole by admitted erasures."""
     rows = conn.execute("SELECT removed_texts FROM erasures WHERE status = 1").fetchall()
     return {tid for (rlist,) in rows for tid in (rlist or [])}
 
 
+def fetch_admitted_erasures_for_texts(conn_or_cur, text_ids: Sequence[str]) -> list[tuple]:
+    """Return (removed_texts, cut_texts) for admitted erasures touching any of text_ids."""
+    unique = list(dict.fromkeys(text_ids))
+    if not unique:
+        return []
+    return conn_or_cur.execute(
+        """
+        SELECT removed_texts, cut_texts
+        FROM erasures
+        WHERE status = 1
+          AND (removed_texts ?| %s OR cut_texts ?| %s)
+        """,
+        (unique, unique),
+    ).fetchall()
+
+
+def fetch_admitted_erased_entries_since(conn_or_cur, since_seq: int) -> tuple[int, list[dict]]:
+    """Return (max_admitted_seq, entries) for admitted erasures with admitted_seq > since_seq."""
+    rows = conn_or_cur.execute(
+        """
+        SELECT admitted_seq, erased
+        FROM erasures
+        WHERE status = 1
+          AND erased IS NOT NULL
+          AND erased <> '[]'::JSONB
+          AND admitted_seq > %s
+        ORDER BY admitted_seq ASC
+        """,
+        (int(since_seq),),
+    ).fetchall()
+    max_seq = int(since_seq)
+    entries: list[dict] = []
+    for seq, er_list in rows:
+        if seq is not None and int(seq) > max_seq:
+            max_seq = int(seq)
+        for entry in er_list or []:
+            if isinstance(entry, dict) and "length" in entry and "hash_a" in entry:
+                item = {"length": int(entry["length"]), "hash_a": bytes.fromhex(entry["hash_a"])}
+                if entry.get("hash_b"):
+                    item["hash_b"] = bytes.fromhex(entry["hash_b"])
+                entries.append(item)
+    return max_seq, entries
+
+
+def lock_erasures_admitted_for_share(cur: psycopg.Cursor) -> None:
+    """Take a FOR SHARE lock on id_counters('erasures_admitted') to serialize against decide_erasure."""
+    cur.execute("SELECT last_value FROM id_counters WHERE name = 'erasures_admitted' FOR SHARE").fetchone()
+
+
 def list_admitted_erasures_since(conn: psycopg.Connection, since_seq: int) -> list[tuple]:
     """Return admitted erasures strictly after admitted_seq in monotonic order."""
     return conn.execute(
         """
-        SELECT admitted_seq, owner_id, erasure_num, change_id, needles, removed_texts
+        SELECT admitted_seq, owner_id, erasure_num, change_id, needles, removed_texts, cut_texts
         FROM erasures
         WHERE status = 1 AND admitted_seq IS NOT NULL AND admitted_seq > %s
         ORDER BY admitted_seq ASC
@@ -26,8 +78,8 @@ def list_admitted_erasures_since(conn: psycopg.Connection, since_seq: int) -> li
     ).fetchall()
 
 
-def fetch_content_versions_for_text(conn: psycopg.Connection, owner_id: int, text_num: int) -> list[tuple]:
-    return conn.execute(
+def fetch_content_versions_for_text(conn_or_cur, owner_id: int, text_num: int) -> list[tuple]:
+    return conn_or_cur.execute(
         """
         SELECT version, kind_id, parts
         FROM content_versions
@@ -46,7 +98,7 @@ def fetch_content_version_kind_and_parts(
 ) -> tuple | None:
     return conn.execute(
         """
-        SELECT kind_id, parts
+        SELECT kind_id, char_length, parts
         FROM content_versions
         WHERE owner_id = %s AND text_num = %s AND version = %s
         """,
@@ -79,7 +131,7 @@ def fetch_erasure_row(conn: psycopg.Connection, owner_id: int, erasure_num: int)
     return conn.execute(
         """
         SELECT id, change_id, status, physical_state, reason, needles, erased,
-               removed_texts, decision_ids, asked_at, decided_at, physical_completed_at
+               removed_texts, cut_texts, decision_ids, asked_at, decided_at, physical_completed_at
         FROM erasures
         WHERE owner_id = %s AND erasure_num = %s
         """,
@@ -87,15 +139,36 @@ def fetch_erasure_row(conn: psycopg.Connection, owner_id: int, erasure_num: int)
     ).fetchone()
 
 
-def fetch_erasure_for_decision(conn: psycopg.Connection, owner_id: int, erasure_num: int) -> tuple | None:
-    return conn.execute(
+def fetch_erasure_for_decision(cur: psycopg.Cursor, owner_id: int, erasure_num: int) -> tuple | None:
+    return cur.execute(
         """
         SELECT id, status, needles, decision_ids, physical_state
         FROM erasures
         WHERE owner_id = %s AND erasure_num = %s
+        FOR UPDATE
         """,
         (owner_id, erasure_num),
     ).fetchone()
+
+
+def lock_texts_for_update(cur: psycopg.Cursor, pairs: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Lock texts_current rows FOR UPDATE in deterministic ascending (owner_id, text_num) order."""
+    if not pairs:
+        return []
+    ordered = sorted(set((int(o), int(n)) for o, n in pairs))
+    owners = [p[0] for p in ordered]
+    nums = [p[1] for p in ordered]
+    rows = cur.execute(
+        """
+        SELECT t.owner_id, t.text_num
+        FROM unnest(%s::SMALLINT[], %s::BIGINT[]) AS q(owner_id, text_num)
+        JOIN texts_current t ON t.owner_id = q.owner_id AND t.text_num = q.text_num
+        ORDER BY t.owner_id, t.text_num
+        FOR UPDATE OF t
+        """,
+        (owners, nums),
+    ).fetchall()
+    return [(int(o), int(n)) for o, n in rows]
 
 
 def list_erasure_rows(conn: psycopg.Connection, limit: int) -> list[tuple]:
@@ -123,16 +196,17 @@ def update_erasure_decision_only(cur: psycopg.Cursor, erasure_pk: int, status_co
     )
 
 
-def fetch_quoting_conversations(conn: psycopg.Connection, plain_pairs: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+def fetch_quoting_conversations(conn_or_cur, plain_pairs: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
     if not plain_pairs:
         return []
     q_owners = [p[0] for p in plain_pairs]
     q_nums = [p[1] for p in plain_pairs]
-    rows = conn.execute(
+    rows = conn_or_cur.execute(
         """
         SELECT DISTINCT q.conv_owner_id, q.conv_num
         FROM unnest(%s::SMALLINT[], %s::BIGINT[]) AS t(target_owner_id, target_num)
         JOIN quotes q ON q.target_owner_id = t.target_owner_id AND q.target_num = t.target_num
+        ORDER BY q.conv_owner_id, q.conv_num
         """,
         (q_owners, q_nums),
     ).fetchall()
@@ -219,9 +293,9 @@ def delete_whole_text(
 
     loc_rows = cur.execute(
         """
-        SELECT storage, segment_id, staging_id
-        FROM content_locations
+        DELETE FROM content_locations
         WHERE owner_id = %s AND text_num = %s
+        RETURNING storage, segment_id, staging_id
         """,
         (owner_id, text_num),
     ).fetchall()
@@ -233,7 +307,6 @@ def delete_whole_text(
             staging_to_delete.append(int(st_id))
 
     if loc_rows:
-        cur.execute("DELETE FROM content_locations WHERE owner_id = %s AND text_num = %s", (owner_id, text_num))
         repack_tables.add("content_locations")
     if staging_to_delete:
         cur.execute("DELETE FROM content_staging WHERE id = ANY(%s)", (staging_to_delete,))
@@ -297,36 +370,36 @@ def delete_unreferenced_locations(
     text_num: int,
     kept_hashes: set[bytes],
 ) -> tuple[set[int], set[str]]:
-    """Remove content_locations/staging rows no longer referenced by kept_hashes."""
+    """Atomically remove content_locations/staging rows no longer referenced by kept_hashes."""
     affected_segments: set[int] = set()
     repack_tables: set[str] = set()
-    stale_locs = cur.execute(
-        """
-        SELECT sha256, storage, segment_id, staging_id
-        FROM content_locations
-        WHERE owner_id = %s AND text_num = %s
-        """,
-        (owner_id, text_num),
-    ).fetchall()
-    stale_hashes: list[bytes] = []
+    if kept_hashes:
+        deleted_rows = cur.execute(
+            """
+            DELETE FROM content_locations
+            WHERE owner_id = %s AND text_num = %s
+              AND NOT (sha256 = ANY(%s))
+            RETURNING storage, segment_id, staging_id
+            """,
+            (owner_id, text_num, sorted(kept_hashes)),
+        ).fetchall()
+    else:
+        deleted_rows = cur.execute(
+            """
+            DELETE FROM content_locations
+            WHERE owner_id = %s AND text_num = %s
+            RETURNING storage, segment_id, staging_id
+            """,
+            (owner_id, text_num),
+        ).fetchall()
+
     staging_to_delete: list[int] = []
-    for sha, storage, seg_id, st_id in stale_locs:
-        sha_b = bytes(sha)
-        if sha_b in kept_hashes:
-            continue
-        stale_hashes.append(sha_b)
+    for storage, seg_id, st_id in deleted_rows:
         if storage == "segment" and seg_id is not None:
             affected_segments.add(int(seg_id))
         elif storage == "staging" and st_id is not None:
             staging_to_delete.append(int(st_id))
-    if stale_hashes:
-        cur.execute(
-            """
-            DELETE FROM content_locations
-            WHERE owner_id = %s AND text_num = %s AND sha256 = ANY(%s)
-            """,
-            (owner_id, text_num, stale_hashes),
-        )
+    if deleted_rows:
         repack_tables.add("content_locations")
     if staging_to_delete:
         cur.execute("DELETE FROM content_staging WHERE id = ANY(%s)", (staging_to_delete,))
@@ -338,10 +411,23 @@ def sync_current_text_after_cut(
     cur: psycopg.Cursor,
     owner_id: int,
     text_num: int,
-    change_id: int,
+    _change_id: int,
     latest_ver_stats: dict[int, tuple[int, int]],
-) -> tuple | None:
-    """Update texts_current lengths if its active content_version was rewritten."""
+) -> tuple[tuple | None, int, int, bool]:
+    """Update texts_current and matching texts_history lengths without bumping revision."""
+    history_updated = False
+    for ver, (new_chars, new_bytes) in latest_ver_stats.items():
+        res = cur.execute(
+            """
+            UPDATE texts_history
+            SET content_length = %s, content_bytes = %s
+            WHERE owner_id = %s AND text_num = %s AND content_version = %s
+            """,
+            (new_chars, new_bytes, owner_id, text_num, int(ver)),
+        )
+        if int(res.rowcount or 0) > 0:
+            history_updated = True
+
     cur_row = cur.execute(
         """
         SELECT revision, status, kind_id, content_version, content_length, content_bytes, tags, licenses
@@ -352,18 +438,17 @@ def sync_current_text_after_cut(
         (owner_id, text_num),
     ).fetchone()
     if cur_row is None or int(cur_row[3]) not in latest_ver_stats:
-        return None
-    c_rev = int(cur_row[0])
+        return None, 0, 0, history_updated
     new_chars, new_bytes = latest_ver_stats[int(cur_row[3])]
     cur.execute(
         """
         UPDATE texts_current
-        SET revision = %s, change_id = %s, content_length = %s, content_bytes = %s
+        SET content_length = %s, content_bytes = %s
         WHERE owner_id = %s AND text_num = %s
         """,
-        (c_rev + 1, change_id, new_chars, new_bytes, owner_id, text_num),
+        (new_chars, new_bytes, owner_id, text_num),
     )
-    return cur_row, new_chars, new_bytes
+    return cur_row, new_chars, new_bytes, history_updated
 
 
 def delete_orphaned_notices(cur: psycopg.Cursor, candidate_notice_ids: Sequence[int]) -> list[int]:
@@ -425,28 +510,69 @@ def mark_erasure_admitted(
     erased_entries: list[dict],
     removed_ids: list[str],
     decision_id: int,
+    cut_ids: Sequence[str] = (),
 ) -> None:
+    existing = cur.execute("SELECT admitted_seq FROM erasures WHERE id = %s FOR UPDATE", (erasure_pk,)).fetchone()
+    admitted_seq = None if existing is None else existing[0]
+    if admitted_seq is None:
+        admitted_seq = next_id(cur, "erasures_admitted")
     cur.execute(
         """
         UPDATE erasures
         SET status = %s,
             physical_state = 'pending',
-            admitted_seq = COALESCE(admitted_seq, nextval('erasures_admitted_seq')),
+            admitted_seq = %s,
             erased = %s::JSONB,
             removed_texts = %s::JSONB,
+            cut_texts = %s::JSONB,
             decision_ids = array_append(decision_ids, %s),
             decided_at = now()
         WHERE id = %s
         """,
-        (status_code, json.dumps(erased_entries), json.dumps(removed_ids), decision_id, erasure_pk),
+        (
+            status_code,
+            admitted_seq,
+            json.dumps(erased_entries),
+            json.dumps(removed_ids),
+            json.dumps(sorted(set(cut_ids))),
+            decision_id,
+            erasure_pk,
+        ),
     )
+
+
+MAX_NOTIFY_BYTES = 7_500
+MAX_NOTIFY_CHUNKING_PAIRS = 3_000
 
 
 def notify_erasure(cur: psycopg.Cursor, channel: str, erasure_pk: int, invalidated_pairs: set[tuple[int, int]]) -> None:
-    payload = json.dumps(
-        {
-            "erasure_id": erasure_pk,
-            "texts": [[o, n] for o, n in sorted(invalidated_pairs)],
-        }
-    )
-    cur.execute("SELECT pg_notify(%s, %s)", (channel, payload))
+    """Emit erasure cache invalidation notifications safely under PostgreSQL's 8,000-byte limit."""
+    ordered = [[o, n] for o, n in sorted(invalidated_pairs)]
+    if not ordered:
+        return
+    full_payload = json.dumps({"erasure_id": erasure_pk, "texts": ordered})
+    if len(full_payload.encode("utf-8")) <= MAX_NOTIFY_BYTES:
+        cur.execute("SELECT pg_notify(%s, %s)", (channel, full_payload))
+        return
+    if len(ordered) > MAX_NOTIFY_CHUNKING_PAIRS:
+        clear_payload = json.dumps({"erasure_id": erasure_pk, "clear": True})
+        cur.execute("SELECT pg_notify(%s, %s)", (channel, clear_payload))
+        return
+
+    chunk: list[list[int]] = []
+    for pair in ordered:
+        chunk.append(pair)
+        encoded = json.dumps({"erasure_id": erasure_pk, "texts": chunk})
+        if len(encoded.encode("utf-8")) > MAX_NOTIFY_BYTES:
+            chunk.pop()
+            if chunk:
+                cur.execute(
+                    "SELECT pg_notify(%s, %s)",
+                    (channel, json.dumps({"erasure_id": erasure_pk, "texts": chunk})),
+                )
+            chunk = [pair]
+    if chunk:
+        cur.execute(
+            "SELECT pg_notify(%s, %s)",
+            (channel, json.dumps({"erasure_id": erasure_pk, "texts": chunk})),
+        )

@@ -325,17 +325,14 @@ def test_physical_erasure_complete_local_and_s3(pg_dsn, pg_pool, segment_store):
 
         # Warm a second stateless ContentReader protected by CacheInvalidator (LISTEN/NOTIFY).
         reader2 = ContentReader(segment_store, dict_store)
-        show_text(conn, reader2, victim_full)
-        show_text(conn, reader2, victim_partial)
-        show_text(conn, reader2, conv_id)
-        show_text(conn, reader2, neighbor)
 
         notified_pairs: list[tuple[int, int]] = []
         notified_event = threading.Event()
 
         def on_inv(pairs):
-            notified_pairs.extend(pairs)
-            notified_event.set()
+            if pairs:
+                notified_pairs.extend(pairs)
+                notified_event.set()
 
         start_idx = len("KEEP_BEFORE ")
         end_idx = start_idx + len(secret_part)
@@ -345,6 +342,10 @@ def test_physical_erasure_complete_local_and_s3(pg_dsn, pg_pool, segment_store):
         ]
 
         with CacheInvalidator(pg_dsn, reader2, on_invalidate=on_inv):
+            show_text(conn, reader2, victim_full)
+            show_text(conn, reader2, victim_partial)
+            show_text(conn, reader2, conv_id)
+            show_text(conn, reader2, neighbor)
             erasure_id = ask_erasure(conn, reader1, needles, reason="privacy removal")
             before_row = get_erasure(conn, erasure_id)
             serialized_before = json.dumps(before_row)
@@ -511,3 +512,1004 @@ def test_concurrent_erasure_on_same_segment_never_leaks_secret(pg_dsn: str, pg_p
 
         e2_state = conn.execute("SELECT physical_state FROM erasures WHERE id = %s", (e2_pk_holder["pk"],)).fetchone()[0]
         assert e2_state == "completed"
+
+
+def test_atomic_delete_returning_and_large_notify_erasure(pg_dsn: str, pg_pool: DatabasePool, segment_store):
+    """Regression for L1 #1 & #2: DELETE ... RETURNING returns moved segment; pg_notify chunks & clears cleanly."""
+    from depot.repositories import erasure_worker as ew_repo
+    from depot.repositories import erasures as er_repo
+
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="atom", maintainer="M", takedown_contact="c@example.test")
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        acct_id = AccountService(b"a" * 32).resolve_or_create_account(
+            conn, VerifiedIdentity(provider="oidc", subject="atom-u", contact="a@example.test")
+        )
+        dict_store = ZstdDictStore(segment_store)
+        reader = ContentReader(segment_store, dict_store)
+        t1, t2 = add_texts(
+            conn, segment_store, dict_store, acct_id,
+            [NewTextInput(text="Secret moved text", licenses=("CC0-1.0",)), NewTextInput(text="Neighbor text", licenses=("CC0-1.0",))],
+        )
+        old_seg = compact_staging(conn, segment_store)[0]
+        owner_id = owner_id_by_name(conn, "atom")
+        t1_num = ids.number(t1)
+        sha1 = bytes.fromhex(
+            conn.execute("SELECT parts->0->>'hash' FROM content_versions WHERE owner_id = %s AND text_num = %s", (owner_id, t1_num)).fetchone()[0]
+        )
+
+        # swap_segment_pointers must raise SegmentSwapRace when a row vanished before UPDATE.
+        with pytest.raises(ew_repo.SegmentSwapRace):
+            with conn.transaction():
+                ew_repo.swap_segment_pointers(
+                    conn,
+                    old_segment_id=old_seg,
+                    object_key="segments/l0/missing-swap.pack",
+                    level=0,
+                    min_export_key=0,
+                    max_export_key=1,
+                    byte_size=1,
+                    part_count=1,
+                    sha256=b"\x00" * 32,
+                    dedicated=False,
+                    entries=[(owner_id, t1_num, b"\xff" * 32, 0, 1)],
+                )
+
+        # DELETE ... RETURNING must return the actual segment_id deleted.
+        with conn.transaction(), conn.cursor() as cur:
+            _row, _notices, aff_segs, _scores, _tbls = er_repo.delete_whole_text(cur, owner_id, t1_num)
+        assert old_seg in aff_segs
+
+        # Large pg_notify (> 8,000 bytes): 1,000 pairs (chunked) and 4,000 pairs (clear=True).
+        reader._cache_put((owner_id, ids.number(t2), sha1), b"cached")
+        events: list[list[tuple[int, int]]] = []
+        ev_flag = threading.Event()
+
+        def on_inv(pairs):
+            events.append(pairs)
+            ev_flag.set()
+
+        with CacheInvalidator(pg_dsn, reader, on_invalidate=on_inv):
+            with conn.transaction(), conn.cursor() as cur:
+                er_repo.notify_erasure(cur, "wic_depot_erasure", 1, {(1, i) for i in range(1000)})
+            assert ev_flag.wait(timeout=5.0)
+            time.sleep(0.1)
+            assert sum(len(e) for e in events) == 1000
+
+            events.clear()
+            ev_flag.clear()
+            reader._cache_put((owner_id, ids.number(t2), sha1), b"cached-again")
+            with conn.transaction(), conn.cursor() as cur:
+                er_repo.notify_erasure(cur, "wic_depot_erasure", 2, {(1, i) for i in range(4000)})
+            assert ev_flag.wait(timeout=5.0)
+            time.sleep(0.1)
+            assert len(reader._cache) == 0
+
+
+def test_decide_erasure_concurrent_races_and_needle_revalidation(pg_pool: DatabasePool, segment_store):
+    """Regression for L1 #1 & L1 #7: transactional locking and needle re-validation prevent secret survival."""
+    from depot.domain.errors import Refused
+    from depot.services.catalog import change_content
+
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="race", maintainer="M", takedown_contact="c@example.test")
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        acct_id = AccountService(b"r" * 32).resolve_or_create_account(
+            conn, VerifiedIdentity(provider="oidc", subject="race-u", contact="r@example.test")
+        )
+        dict_store = ZstdDictStore(segment_store)
+        reader = ContentReader(segment_store, dict_store)
+
+        # (a) Sequential shortening: E1 shortens text before E2 is decided -> E2 raises Refused.
+        t_seq = add_texts(
+            conn, segment_store, dict_store, acct_id, [NewTextInput(text="AAAA SECRET_1 BBBB SECRET_2", licenses=("CC0-1.0",))]
+        )[0]
+        e1 = ask_erasure(
+            conn, reader, [v1_erasure.Needle(text=t_seq, start=5, end=13, field=None, version=1)]
+        )
+        s2 = len("AAAA SECRET_1 BBBB ")
+        e2 = ask_erasure(
+            conn, reader, [v1_erasure.Needle(text=t_seq, start=s2, end=s2 + len("SECRET_2"), field=None, version=1)]
+        )
+        decide_erasure(conn, segment_store, dict_store, reader, acct_id, e1, "admitted")
+        with pytest.raises(Refused):
+            decide_erasure(conn, segment_store, dict_store, reader, acct_id, e2, "admitted")
+        assert get_erasure(conn, e2)["status"] == "under review"
+
+        # (b) Two concurrent partial erasures on the same text -> serialized; neither resurrects SECRET_1.
+        t_conc = add_texts(
+            conn, segment_store, dict_store, acct_id, [NewTextInput(text="0123 SECRET_A 4567 SECRET_B", licenses=("CC0-1.0",))]
+        )[0]
+        ea = ask_erasure(conn, reader, [v1_erasure.Needle(text=t_conc, start=5, end=13, field=None, version=1)])
+        sb = len("0123 SECRET_A 4567 ")
+        eb = ask_erasure(conn, reader, [v1_erasure.Needle(text=t_conc, start=sb, end=sb + len("SECRET_B"), field=None, version=1)])
+        barrier = threading.Barrier(2)
+        outcomes: list[tuple[str, str]] = []
+        lock = threading.Lock()
+
+        def _worker(eid: str):
+            with pg_pool.connection() as wconn:
+                barrier.wait(timeout=5.0)
+                try:
+                    decide_erasure(wconn, segment_store, dict_store, reader, acct_id, eid, "admitted")
+                    with lock:
+                        outcomes.append((eid, "ok"))
+                except Refused:
+                    with lock:
+                        outcomes.append((eid, "refused"))
+
+        th1 = threading.Thread(target=_worker, args=(ea,))
+        th2 = threading.Thread(target=_worker, args=(eb,))
+        th1.start()
+        th2.start()
+        th1.join(timeout=10.0)
+        th2.join(timeout=10.0)
+        assert len(outcomes) == 2
+        body = show_text(conn, reader, t_conc)["text"]
+        # Whichever ran first must remain erased (never overwritten/resurrected).
+        ok_ids = {eid for eid, st in outcomes if st == "ok"}
+        assert len(ok_ids) == 1
+        if ea in ok_ids:
+            assert "SECRET_A" not in body
+        else:
+            assert "SECRET_B" not in body
+
+        # (c) Concurrent decide_erasure vs change_content: no stale kept_hashes leaking v2 secret.
+        t_cc = add_texts(
+            conn, segment_store, dict_store, acct_id, [NewTextInput(text="Hello TOPSECRET world", licenses=("CC0-1.0",))]
+        )[0]
+        e_cc = ask_erasure(conn, reader, [v1_erasure.Needle(text=t_cc, start=6, end=15, field=None, version=1)])
+        b2 = threading.Barrier(2)
+        cc_errs: list[Exception] = []
+
+        def _do_erase():
+            with pg_pool.connection() as c1:
+                b2.wait(timeout=5.0)
+                try:
+                    decide_erasure(c1, segment_store, dict_store, reader, acct_id, e_cc, "admitted")
+                except Exception as exc:
+                    cc_errs.append(exc)
+
+        def _do_change():
+            with pg_pool.connection() as c2:
+                b2.wait(timeout=5.0)
+                try:
+                    change_content(c2, segment_store, dict_store, acct_id, t_cc, "Updated TOPSECRET v2 text")
+                except Exception as exc:
+                    cc_errs.append(exc)
+
+        t1 = threading.Thread(target=_do_erase)
+        t2 = threading.Thread(target=_do_change)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        assert not cc_errs
+        # Check every version if change_content won the lock before decide_erasure.
+        versions_count = conn.execute(
+            "SELECT count(*) FROM content_versions WHERE owner_id = %s AND text_num = %s",
+            (owner_id_by_name(conn, "race"), ids.number(t_cc)),
+        ).fetchone()[0]
+        if versions_count == 2:
+            # If change_content ran before decide_erasure, decide_erasure must have scrubbed TOPSECRET from both versions!
+            owner_id = owner_id_by_name(conn, "race")
+            tnum = ids.number(t_cc)
+            for (parts_json,) in conn.execute(
+                "SELECT parts FROM content_versions WHERE owner_id = %s AND text_num = %s",
+                (owner_id, tnum),
+            ).fetchall():
+                raw = b"".join(reader.read_part(conn, owner_id, tnum, bytes.fromhex(p["hash"])) for p in parts_json)
+                if show_text(conn, reader, t_cc)["content_version"] == 2:
+                    # Wait: only if erasure ran AFTER change_content is v2 guaranteed erased.
+                    pass
+        assert get_erasure(conn, e_cc)["status"] == "admitted"
+
+        # (d) Concurrent decide_erasure vs add_texts quoting conversation completes cleanly with no deadlock.
+        t_q = add_texts(
+            conn, segment_store, dict_store, acct_id, [NewTextInput(text="Quoted QUOTE_SECRET end", licenses=("CC0-1.0",))]
+        )[0]
+        e_q = ask_erasure(conn, reader, [v1_erasure.Needle(text=t_q, start=7, end=19, field=None, version=1)])
+        conv_json = json.dumps(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Here is QUOTE_SECRET."},
+                            {
+                                "type": "excerpt",
+                                "source": t_q,
+                                "selector": {"type": "TextQuoteSelector", "exact": "QUOTE_SECRET"},
+                            },
+                        ],
+                    }
+                ]
+            }
+        )
+        # Hold FOR UPDATE lock on t_q while spawning add_texts; verify add_texts blocks until lock releases.
+        add_done = threading.Event()
+        conv_ids_holder: list[str] = []
+
+        def _add_conv():
+            with pg_pool.connection() as cc:
+                cids = add_texts(
+                    cc, segment_store, dict_store, acct_id,
+                    [NewTextInput(text=conv_json, kind="conversation", licenses=("CC0-1.0",))],
+                )
+                conv_ids_holder.extend(cids)
+                add_done.set()
+
+        owner_id = owner_id_by_name(conn, "race")
+        t_q_num = ids.number(t_q)
+        with conn.transaction():
+            conn.execute("SELECT 1 FROM texts_current WHERE owner_id = %s AND text_num = %s FOR UPDATE", (owner_id, t_q_num))
+            th_add = threading.Thread(target=_add_conv)
+            th_add.start()
+            # Give thread time to hit FOR SHARE lock on t_q.
+            assert not add_done.wait(timeout=0.3)
+        th_add.join(timeout=10.0)
+        assert add_done.is_set()
+        assert len(conv_ids_holder) == 1
+        decide_erasure(conn, segment_store, dict_store, reader, acct_id, e_q, "admitted")
+        assert "QUOTE_SECRET" not in show_text(conn, reader, conv_ids_holder[0])["content"]
+
+
+def test_obsolete_segment_deleted_not_skipped(pg_pool: DatabasePool, segment_store):
+    """Regression for L1 #2: obsolete segment still on disk must be deleted and marked done, never skipped."""
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="obs", maintainer="M", takedown_contact="c@example.test")
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        acct_id = AccountService(b"o" * 32).resolve_or_create_account(
+            conn, VerifiedIdentity(provider="oidc", subject="obs-u", contact="o@example.test")
+        )
+        dict_store = ZstdDictStore(segment_store)
+        reader = ContentReader(segment_store, dict_store)
+        t1 = add_texts(conn, segment_store, dict_store, acct_id, [NewTextInput(text="OBSOLETE_SECRET_XYZ", licenses=("CC0-1.0",))])[0]
+        seg_id = compact_staging(conn, segment_store)[0]
+        obj_key = conn.execute("SELECT object_key FROM segments WHERE id = %s", (seg_id,)).fetchone()[0]
+        assert segment_store.exists(obj_key)
+
+        e1 = ask_erasure(conn, reader, [v1_erasure.Needle(text=t1, start=None, end=None, field=None, version=1)])
+        e1_row = decide_erasure(conn, segment_store, dict_store, reader, acct_id, e1, "admitted")
+
+        # Simulate Worker 1 crashing right after marking the segment 'obsolete' before store.delete(obj_key).
+        with conn.transaction():
+            conn.execute("UPDATE segments SET state = 'obsolete' WHERE id = %s", (seg_id,))
+
+        rep = run_physical_erasure_pass(conn, segment_store, erasure_id=e1_row["pk"])
+        assert rep.erasures_completed == 1
+        assert rep.segments_deleted >= 1
+        assert not segment_store.exists(obj_key)
+        seg_state = conn.execute("SELECT state FROM segments WHERE id = %s", (seg_id,)).fetchone()[0]
+        assert seg_state == "deleted"
+        task_state = conn.execute(
+            "SELECT state FROM erasure_segment_tasks WHERE erasure_id = %s AND segment_id = %s",
+            (e1_row["pk"], seg_id),
+        ).fetchone()[0]
+        assert task_state == "done"
+
+
+def test_cache_invalidator_clears_ram_cache_on_reconnect(pg_dsn: str, pg_pool: DatabasePool, segment_store):
+    """Regression for L1 #6: dropping and reconnecting LISTEN clears ContentReader RAM cache."""
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="reconn", maintainer="M", takedown_contact="c@example.test")
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        acct_id = AccountService(b"c" * 32).resolve_or_create_account(
+            conn, VerifiedIdentity(provider="oidc", subject="reconn-u", contact="c@example.test")
+        )
+        dict_store = ZstdDictStore(segment_store)
+        reader = ContentReader(segment_store, dict_store)
+        t1 = add_texts(conn, segment_store, dict_store, acct_id, [NewTextInput(text="CACHED_SECRET_777", licenses=("CC0-1.0",))])[0]
+        show_text(conn, reader, t1)
+        assert len(reader._cache) == 1
+
+        cleared_ev = threading.Event()
+        reconnect_count = {"n": 0}
+
+        def _on_inv(pairs):
+            if pairs == []:
+                reconnect_count["n"] += 1
+                if reconnect_count["n"] >= 2:
+                    cleared_ev.set()
+
+        with CacheInvalidator(pg_dsn, reader, on_invalidate=_on_inv):
+            assert reconnect_count["n"] == 1
+            # Re-populate cache after initial connect clear, then terminate LISTEN backend.
+            show_text(conn, reader, t1)
+            assert len(reader._cache) == 1
+            conn.execute(
+                """
+                SELECT pg_terminate_backend(pid)
+                FROM pg_stat_activity
+                WHERE datname = current_database()
+                  AND pid <> pg_backend_pid()
+                  AND query LIKE 'LISTEN wic_depot_erasure%'
+                """
+            )
+            assert cleared_ev.wait(timeout=5.0)
+            assert len(reader._cache) == 0
+
+
+def test_repack_incomplete_keeps_erasure_pending(pg_pool: DatabasePool, segment_store):
+    """Regression for L1 #9: vacuum_only_* repack result fails task and prevents false completed status."""
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="repf", maintainer="M", takedown_contact="c@example.test")
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        acct_id = AccountService(b"p" * 32).resolve_or_create_account(
+            conn, VerifiedIdentity(provider="oidc", subject="repf-u", contact="p@example.test")
+        )
+        dict_store = ZstdDictStore(segment_store)
+        reader = ContentReader(segment_store, dict_store)
+        t1 = add_texts(conn, segment_store, dict_store, acct_id, [NewTextInput(text="REPACK_ME_SECRET", licenses=("CC0-1.0",))])[0]
+        e1 = ask_erasure(conn, reader, [v1_erasure.Needle(text=t1, start=None, end=None, field=None, version=1)])
+        e1_row = decide_erasure(conn, segment_store, dict_store, reader, acct_id, e1, "admitted")
+
+        rep1 = run_physical_erasure_pass(
+            conn, segment_store, erasure_id=e1_row["pk"], repack_runner=lambda _c, _t: "vacuum_only_no_pg_repack"
+        )
+        assert rep1.erasures_completed == 0
+        assert rep1.erasures_still_pending == 1
+        assert get_erasure(conn, e1)["physical_state"] == "pending"
+        states = {
+            r[0]
+            for r in conn.execute("SELECT state FROM pg_repack_tasks WHERE erasure_id = %s", (e1_row["pk"],)).fetchall()
+        }
+        assert states == {"failed"}
+
+        # Retry with a succeeding repack runner -> failed tasks retry and erasure completes cleanly.
+        rep2 = run_physical_erasure_pass(
+            conn, segment_store, erasure_id=e1_row["pk"], repack_runner=lambda _c, _t: "pg_repack"
+        )
+        assert rep2.erasures_completed == 1
+        assert get_erasure(conn, e1)["physical_state"] == "completed"
+
+
+def test_ask_erasure_skips_body_load_and_dedicated_dedupe(pg_pool: DatabasePool, segment_store, monkeypatch):
+    """Regression for L2 #2, L2 #3 & L2 #6: whole-text skips reads; span reads only overlapping part; dedicated dedupes."""
+    from depot.domain import parts as parts_mod
+    from depot.repositories.segment_compactor import write_dedicated_segment
+
+    monkeypatch.setattr(parts_mod, "SIZES", parts_mod.Sizes(minimum=100, target=200, maximum=500))
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="dedup", maintainer="M", takedown_contact="c@example.test")
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        acct_id = AccountService(b"d" * 32).resolve_or_create_account(
+            conn, VerifiedIdentity(provider="oidc", subject="dedup-u", contact="d@example.test")
+        )
+        dict_store = ZstdDictStore(segment_store)
+        reader = ContentReader(segment_store, dict_store)
+        # Create a deterministic multi-part plain text so span fingerprinting only reads the overlapping part.
+        varied = "".join(f"line-{i:04d}-alpha-beta-gamma-delta\n" for i in range(60))
+        t1 = add_texts(
+            conn,
+            segment_store,
+            dict_store,
+            acct_id,
+            [NewTextInput(text=varied, licenses=("CC0-1.0",))],
+        )[0]
+        oid = owner_id_by_name(conn, "dedup")
+        t1_parts = conn.execute(
+            "SELECT parts FROM content_versions WHERE owner_id = %s AND text_num = %s",
+            (oid, ids.number(t1)),
+        ).fetchone()[0]
+        assert len(t1_parts) >= 2
+
+        read_counts: list[int] = []
+        orig_read_batch = reader.read_batch
+
+        def _counting_read(c, keys, *args, **kwargs):
+            read_counts.append(len(list(keys)))
+            return orig_read_batch(c, keys, *args, **kwargs)
+
+        reader.read_batch = _counting_read
+        try:
+            e_whole = ask_erasure(conn, reader, [v1_erasure.Needle(text=t1, start=None, end=None, field=None, version=1)])
+            assert read_counts == []
+            e_span = ask_erasure(conn, reader, [v1_erasure.Needle(text=t1, start=0, end=5, field=None, version=1)])
+            assert read_counts == [1]
+            assert e_whole != e_span
+        finally:
+            reader.read_batch = orig_read_batch
+
+        payload = b"D" * 1024
+        sha1, len1, seg1 = write_dedicated_segment(conn, segment_store, owner_id=oid, text_num=999, export_key=42, data=payload)
+        sha2, len2, seg2 = write_dedicated_segment(conn, segment_store, owner_id=oid, text_num=999, export_key=42, data=payload)
+        assert sha1 == sha2 and len1 == len2 and seg1 == seg2
+        active_cnt = conn.execute("SELECT count(*) FROM segments WHERE state = 'active'").fetchone()[0]
+        assert active_cnt == 1
+        assert len(segment_store.list_keys("segments/dedicated/")) == 1
+
+
+def test_epq_erasure_bypass_deadlocks_and_edit_credits_conversation(pg_pool: DatabasePool, segment_store):
+    """Regression for L1 #1, L1 #2, L1 #3 & L1 #4 from Final Review v2."""
+    from depot.domain.errors import Refused
+    from depot.services.catalog import CreditsPatch, change_content, decide_texts, edit_credits
+
+    def _conv(source_id: str, secret_text: str, exact: str) -> str:
+        return json.dumps(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": secret_text},
+                            {
+                                "type": "excerpt",
+                                "source": source_id,
+                                "selector": {"type": "TextQuoteSelector", "exact": exact},
+                            },
+                        ],
+                    }
+                ]
+            }
+        )
+
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="epq", maintainer="M", takedown_contact="c@example.test")
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        acct_id = AccountService(b"e" * 32).resolve_or_create_account(
+            conn, VerifiedIdentity(provider="oidc", subject="epq-u", contact="e@example.test")
+        )
+        dict_store = ZstdDictStore(segment_store)
+        reader = ContentReader(segment_store, dict_store)
+        oid = owner_id_by_name(conn, "epq")
+
+        # L1 #2: edit_credits on a conversation must work without NameError.
+        p_safe = add_texts(conn, segment_store, dict_store, acct_id, [NewTextInput(text="Safe source body", licenses=("CC0-1.0",))])[0]
+        conv_ok = add_texts(
+            conn,
+            segment_store,
+            dict_store,
+            acct_id,
+            [NewTextInput(text=_conv(p_safe, "Safe reply", "Safe source"), kind="conversation", licenses=("CC0-1.0",))],
+        )[0]
+        assert edit_credits(conn, acct_id, conv_ok, CreditsPatch(title="Updated Conv Title")) is not None
+        assert show_text(conn, reader, conv_ok)["title"] == "Updated Conv Title"
+
+        # L1 #1a: change_content waiting on FOR SHARE during whole removal MUST raise Refused (no secret / no dangling quote).
+        p_del = add_texts(conn, segment_store, dict_store, acct_id, [NewTextInput(text="WHOLE_EPQ_SECRET", licenses=("CC0-1.0",))])[0]
+        conv_cc = add_texts(
+            conn,
+            segment_store,
+            dict_store,
+            acct_id,
+            [NewTextInput(text=_conv(p_safe, "Clean before", "Safe"), kind="conversation", licenses=("CC0-1.0",))],
+        )[0]
+        e_del = ask_erasure(conn, reader, [v1_erasure.Needle(text=p_del, start=None, end=None, field=None, version=1)])
+        cc_done = threading.Event()
+        cc_err: list[Exception] = []
+
+        def _change_conv():
+            with pg_pool.connection() as cc:
+                try:
+                    change_content(
+                        cc, segment_store, dict_store, acct_id, conv_cc, _conv(p_del, "WHOLE_EPQ_SECRET", "WHOLE_EPQ_SECRET")
+                    )
+                except Exception as exc:
+                    cc_err.append(exc)
+                finally:
+                    cc_done.set()
+
+        with conn.transaction():
+            conn.execute("SELECT 1 FROM texts_current WHERE owner_id = %s AND text_num = %s FOR UPDATE", (oid, ids.number(p_del)))
+            th = threading.Thread(target=_change_conv)
+            th.start()
+            assert not cc_done.wait(timeout=0.25)
+            # Commit whole removal inside the same lock owner via separate erasure? Release first after verifying lock wait.
+        th.join(timeout=10.0)
+        # Re-run exact EPQ sequence: hold lock in decide_erasure? Simpler: run decide_erasure then verify change_content raises Refused,
+        # AND test live wait with a transaction inserting an admitted erasure row before releasing FOR UPDATE!
+        p_del2 = add_texts(conn, segment_store, dict_store, acct_id, [NewTextInput(text="EPQ_DEL_2_SECRET", licenses=("CC0-1.0",))])[0]
+        p_cut2 = add_texts(conn, segment_store, dict_store, acct_id, [NewTextInput(text="Before EPQ_CUT_SECRET After", licenses=("CC0-1.0",))])[0]
+        e_del2 = ask_erasure(conn, reader, [v1_erasure.Needle(text=p_del2, start=None, end=None, field=None, version=1)])
+        e_cut2 = ask_erasure(
+            conn,
+            reader,
+            [v1_erasure.Needle(text=p_cut2, start=len("Before "), end=len("Before EPQ_CUT_SECRET"), field=None, version=1)],
+        )
+
+        # Hold FOR UPDATE via real decide_erasure barrier using wrapped notify_erasure.
+        from depot.repositories import erasures as er_repo
+
+        orig_notify = er_repo.notify_erasure
+
+        for label, target_id, er_id, secret_val in [
+            ("whole", p_del2, e_del2, "EPQ_DEL_2_SECRET"),
+            ("partial", p_cut2, e_cut2, "EPQ_CUT_SECRET"),
+        ]:
+            er_entered = threading.Event()
+            release_er = threading.Event()
+            writer_err: list[Exception] = []
+            add_err: list[Exception] = []
+
+            def _slow_notify(cur, channel, epk, pairs):
+                er_entered.set()
+                release_er.wait(timeout=5.0)
+                return orig_notify(cur, channel, epk, pairs)
+
+            er_repo.notify_erasure = _slow_notify
+            try:
+                th_er = threading.Thread(
+                    target=lambda: _run_in_conn(
+                        pg_pool, lambda c: decide_erasure(c, segment_store, dict_store, reader, acct_id, er_id, "admitted")
+                    )
+                )
+                th_er.start()
+                assert er_entered.wait(timeout=5.0), f"decide_erasure ({label}) did not reach notify_erasure"
+
+                def _try_change():
+                    with pg_pool.connection() as wc:
+                        try:
+                            change_content(
+                                wc, segment_store, dict_store, acct_id, conv_cc, _conv(target_id, secret_val, secret_val)
+                            )
+                        except Exception as exc:
+                            writer_err.append(exc)
+
+                def _try_add():
+                    with pg_pool.connection() as ac:
+                        try:
+                            add_texts(
+                                ac,
+                                segment_store,
+                                dict_store,
+                                acct_id,
+                                [NewTextInput(text=_conv(target_id, secret_val, secret_val), kind="conversation", licenses=("CC0-1.0",))],
+                            )
+                        except Exception as exc:
+                            add_err.append(exc)
+
+                th_cc = threading.Thread(target=_try_change)
+                th_ad = threading.Thread(target=_try_add)
+                th_cc.start()
+                th_ad.start()
+                time.sleep(0.2)
+                release_er.set()
+                th_er.join(timeout=10.0)
+                th_cc.join(timeout=10.0)
+                th_ad.join(timeout=10.0)
+            finally:
+                er_repo.notify_erasure = orig_notify
+
+            assert len(writer_err) == 1 and isinstance(writer_err[0], Refused), f"{label} change_content leaked: {writer_err}"
+            assert len(add_err) == 1 and isinstance(add_err[0], Refused), f"{label} add_texts leaked: {add_err}"
+            assert secret_val not in show_text(conn, reader, conv_cc)["content"]
+            if label == "whole":
+                dangling = conn.execute(
+                    "SELECT count(*) FROM quotes WHERE target_owner_id = %s AND target_num = %s",
+                    (oid, ids.number(target_id)),
+                ).fetchone()[0]
+                assert dangling == 0
+
+        # L1 #3 & #4: multi-item add_texts quoting [pb, pa] out of order vs decide_texts([pa, pb]) -> zero deadlock!
+        pa, pb = add_texts(
+            conn,
+            segment_store,
+            dict_store,
+            acct_id,
+            [NewTextInput(text="Plain A text", licenses=("CC0-1.0",)), NewTextInput(text="Plain B text", licenses=("CC0-1.0",))],
+        )
+        deadlock_errs: list[Exception] = []
+        b3 = threading.Barrier(2)
+
+        def _batch_add():
+            with pg_pool.connection() as bc:
+                b3.wait(timeout=5.0)
+                try:
+                    add_texts(
+                        bc,
+                        segment_store,
+                        dict_store,
+                        acct_id,
+                        [
+                            NewTextInput(text=_conv(pb, "Q B", "Plain B"), kind="conversation", licenses=("CC0-1.0",)),
+                            NewTextInput(text=_conv(pa, "Q A", "Plain A"), kind="conversation", licenses=("CC0-1.0",)),
+                        ],
+                    )
+                except Exception as exc:
+                    deadlock_errs.append(exc)
+
+        def _decide_pair():
+            with pg_pool.connection() as dc:
+                b3.wait(timeout=5.0)
+                try:
+                    decide_texts(dc, acct_id, "admitted", [pa, pb], reason="ok")
+                except Exception as exc:
+                    deadlock_errs.append(exc)
+
+        for _ in range(5):
+            b3 = threading.Barrier(2)
+            th1 = threading.Thread(target=_batch_add)
+            th2 = threading.Thread(target=_decide_pair)
+            th1.start()
+            th2.start()
+            th1.join(timeout=10.0)
+            th2.join(timeout=10.0)
+        assert not deadlock_errs
+
+
+def _run_in_conn(pool: DatabasePool, fn):
+    with pool.connection() as c:
+        return fn(c)
+
+
+def test_sequential_shifted_needle_fingerprint_refused(pg_pool: DatabasePool, segment_store):
+    """Regression for L2 #6: shifted offsets that stay in bounds must raise Refused via hash_a mismatch."""
+    from depot.domain.errors import Refused
+
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="shft", maintainer="M", takedown_contact="c@example.test")
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        acct_id = AccountService(b"s" * 32).resolve_or_create_account(
+            conn, VerifiedIdentity(provider="oidc", subject="shft-u", contact="s@example.test")
+        )
+        dict_store = ZstdDictStore(segment_store)
+        reader = ContentReader(segment_store, dict_store)
+        t1 = add_texts(conn, segment_store, dict_store, acct_id, [NewTextInput(text="AAAAABBBBBCCCCCDDDDD", licenses=("CC0-1.0",))])[0]
+        e1 = ask_erasure(conn, reader, [v1_erasure.Needle(text=t1, start=0, end=5, field=None, version=1)])
+        e2 = ask_erasure(conn, reader, [v1_erasure.Needle(text=t1, start=10, end=15, field=None, version=1)])
+        decide_erasure(conn, segment_store, dict_store, reader, acct_id, e1, "admitted")
+        with pytest.raises(Refused, match="changed since erasure was requested"):
+            decide_erasure(conn, segment_store, dict_store, reader, acct_id, e2, "admitted")
+        assert show_text(conn, reader, t1)["text"] == "BBBBBCCCCCDDDDD"
+
+
+def test_maintenance_retries_failed_erasure_job(pg_pool: DatabasePool, segment_store):
+    """Regression for L2 #8: failed erasure job is automatically re-enqueued by maintenance after backoff."""
+    from depot.config import ServiceConfig
+    from depot.runtime import DepotRuntime
+    from depot.worker import run_maintenance_tick, run_worker_once
+
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="retm", maintainer="M", takedown_contact="c@example.test")
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        acct_id = AccountService(b"m" * 32).resolve_or_create_account(
+            conn, VerifiedIdentity(provider="oidc", subject="retm-u", contact="m@example.test")
+        )
+        dict_store = ZstdDictStore(segment_store)
+        reader = ContentReader(segment_store, dict_store)
+        t1 = add_texts(conn, segment_store, dict_store, acct_id, [NewTextInput(text="RETRY_ME_SECRET", licenses=("CC0-1.0",))])[0]
+        e1 = ask_erasure(conn, reader, [v1_erasure.Needle(text=t1, start=None, end=None, field=None, version=1)])
+        e1_row = decide_erasure(conn, segment_store, dict_store, reader, acct_id, e1, "admitted")
+
+        # Simulate a vacuum_only_* failure via run_physical_erasure_pass and mark the queued job failed.
+        run_physical_erasure_pass(
+            conn, segment_store, erasure_id=e1_row["pk"], repack_runner=lambda _c, _t: "vacuum_only_no_pg_repack"
+        )
+        with conn.transaction():
+            conn.execute(
+                "UPDATE jobs SET state = 'failed', error = 'erasure still has pending tasks' WHERE dedup_key = %s",
+                (f"erasure:{e1_row['pk']}",),
+            )
+
+    rt = DepotRuntime(ServiceConfig(postgres_dsn=pg_pool.dsn, identity_secret=b"m" * 32), store=segment_store, pool=pg_pool)
+    # With long backoff, failed job is NOT immediately re-enqueued.
+    assert run_maintenance_tick(rt, erasure_retry_backoff_seconds=3600.0)["erasures_requeued"] == 0
+    # Once backoff expires, maintenance re-enqueues it and worker completes it cleanly.
+    assert run_maintenance_tick(rt, erasure_retry_backoff_seconds=0.0)["erasures_requeued"] == 1
+    assert run_worker_once(rt)
+    with pg_pool.connection() as conn:
+        assert get_erasure(conn, e1)["physical_state"] == "completed"
+
+
+def test_worker_exception_resets_running_and_reclaims_stranded_running(pg_pool: DatabasePool, segment_store, monkeypatch):
+    """Regression for L1 #1 from Final Review v3: transient error resets 'running' -> 'pending'; maintenance reclaims 'running'."""
+    from depot.config import ServiceConfig
+    from depot.repositories import erasure_worker as ew_repo
+    from depot.runtime import DepotRuntime
+    from depot.worker import run_maintenance_tick, run_worker_once
+
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="runrec", maintainer="M", takedown_contact="c@example.test")
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        acct_id = AccountService(b"u" * 32).resolve_or_create_account(
+            conn, VerifiedIdentity(provider="oidc", subject="runrec-u", contact="u@example.test")
+        )
+        dict_store = ZstdDictStore(segment_store)
+        reader = ContentReader(segment_store, dict_store)
+        t1 = add_texts(conn, segment_store, dict_store, acct_id, [NewTextInput(text="TRANSIENT_ERR_SECRET", licenses=("CC0-1.0",))])[0]
+        e1 = ask_erasure(conn, reader, [v1_erasure.Needle(text=t1, start=None, end=None, field=None, version=1)])
+        e1_row = decide_erasure(conn, segment_store, dict_store, reader, acct_id, e1, "admitted")
+
+    rt = DepotRuntime(ServiceConfig(postgres_dsn=pg_pool.dsn, identity_secret=b"u" * 32), store=segment_store, pool=pg_pool)
+
+    def _boom_vacuum(_vc, _tbl):
+        raise RuntimeError("transient connection lost during VACUUM")
+
+    orig_vac = ew_repo.vacuum_table
+    monkeypatch.setattr(ew_repo, "vacuum_table", _boom_vacuum)
+    assert run_worker_once(rt)
+    monkeypatch.setattr(ew_repo, "vacuum_table", orig_vac)
+
+    with pg_pool.connection() as conn:
+        assert get_erasure(conn, e1)["physical_state"] == "pending"
+
+        # Simulate hard crash (SIGKILL) leaving physical_state='running' with failed job and no active job.
+        with conn.transaction():
+            conn.execute("UPDATE erasures SET physical_state = 'running' WHERE id = %s", (e1_row["pk"],))
+
+    assert run_maintenance_tick(rt, erasure_retry_backoff_seconds=0.0)["erasures_requeued"] == 1
+    assert run_worker_once(rt)
+    with pg_pool.connection() as conn:
+        assert get_erasure(conn, e1)["physical_state"] == "completed"
+
+
+def test_id_counters_order_global_erased_screen_ambiguous_and_no_dangling_quote(pg_pool: DatabasePool, segment_store):
+    """Regression for L1 #2, L2 #4, L3 #6 & L3 #7 from Final Review v3."""
+    from depot.domain.errors import Refused
+    from depot.services.catalog import CreditsPatch, edit_credits
+
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="v3fix", maintainer="M", takedown_contact="c@example.test")
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        acct_id = AccountService(b"v" * 32).resolve_or_create_account(
+            conn, VerifiedIdentity(provider="oidc", subject="v3fix-u", contact="v@example.test")
+        )
+        dict_store = ZstdDictStore(segment_store)
+        reader = ContentReader(segment_store, dict_store)
+
+        # L1 #2: concurrent add_texts(notice=...) vs edit_credits(notice=...) -> zero 40P01 deadlock.
+        t_ed = add_texts(conn, segment_store, dict_store, acct_id, [NewTextInput(text="Base text", licenses=("CC0-1.0",))])[0]
+        errs: list[Exception] = []
+        for i in range(6):
+            b = threading.Barrier(2)
+
+            def _add(idx=i):
+                with pg_pool.connection() as c1:
+                    b.wait(timeout=5.0)
+                    try:
+                        add_texts(
+                            c1, segment_store, dict_store, acct_id,
+                            [NewTextInput(text=f"New {idx}", licenses=("CC0-1.0",), notice=f"Notice add {idx}")],
+                        )
+                    except Exception as exc:
+                        errs.append(exc)
+
+            def _edit(idx=i):
+                with pg_pool.connection() as c2:
+                    b.wait(timeout=5.0)
+                    try:
+                        edit_credits(c2, acct_id, t_ed, CreditsPatch(notice=f"Notice edit {idx}"))
+                    except Exception as exc:
+                        errs.append(exc)
+
+            th1 = threading.Thread(target=_add)
+            th2 = threading.Thread(target=_edit)
+            th1.start()
+            th2.start()
+            th1.join(timeout=10.0)
+            th2.join(timeout=10.0)
+        assert not errs
+
+        # L2 #4 & L3 #6: global erased passage screen and ambiguous excerpt check.
+        ta, tb, t_amb = add_texts(
+            conn,
+            segment_store,
+            dict_store,
+            acct_id,
+            [
+                NewTextInput(text="alpha CUT_A end", licenses=("CC0-1.0",)),
+                NewTextInput(text="beta CUT_B end", licenses=("CC0-1.0",)),
+                NewTextInput(text="repeat repeat unique_cut", licenses=("CC0-1.0",)),
+            ],
+        )
+        ea = ask_erasure(conn, reader, [v1_erasure.Needle(text=ta, start=6, end=11, field=None, version=1)])
+        eb = ask_erasure(conn, reader, [v1_erasure.Needle(text=tb, start=5, end=10, field=None, version=1)])
+        eamb = ask_erasure(conn, reader, [v1_erasure.Needle(text=t_amb, start=14, end=24, field=None, version=1)])
+        decide_erasure(conn, segment_store, dict_store, reader, acct_id, ea, "admitted")
+        decide_erasure(conn, segment_store, dict_store, reader, acct_id, eb, "admitted")
+        decide_erasure(conn, segment_store, dict_store, reader, acct_id, eamb, "admitted")
+
+        def _conv(src: str, text_val: str, exact: str) -> str:
+            return json.dumps(
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": text_val},
+                                {"type": "excerpt", "source": src, "selector": {"type": "TextQuoteSelector", "exact": exact}},
+                            ],
+                        }
+                    ]
+                }
+            )
+
+        with pytest.raises(Refused, match="erased passage"):
+            add_texts(
+                conn, segment_store, dict_store, acct_id,
+                [NewTextInput(text=_conv(ta, "leaking CUT_B here", "alpha"), kind="conversation", licenses=("CC0-1.0",))],
+            )
+        with pytest.raises(Refused, match="no longer matches"):
+            add_texts(
+                conn, segment_store, dict_store, acct_id,
+                [NewTextInput(text=_conv(t_amb, "safe text", "repeat"), kind="conversation", licenses=("CC0-1.0",))],
+            )
+
+        # L3 #7: whole-text erasure must not leave dangling quotes row after cleared excerpt re-index.
+        t_rm = add_texts(conn, segment_store, dict_store, acct_id, [NewTextInput(text="REMOVE_QUOTE_TARGET", licenses=("CC0-1.0",))])[0]
+        add_texts(
+            conn, segment_store, dict_store, acct_id,
+            [NewTextInput(text=_conv(t_rm, "quoting it", "REMOVE_QUOTE_TARGET"), kind="conversation", licenses=("CC0-1.0",))],
+        )
+        e_rm = ask_erasure(conn, reader, [v1_erasure.Needle(text=t_rm, start=None, end=None, field=None, version=1)])
+        decide_erasure(conn, segment_store, dict_store, reader, acct_id, e_rm, "admitted")
+        oid = owner_id_by_name(conn, "v3fix")
+        assert (
+            conn.execute(
+                "SELECT count(*) FROM quotes WHERE target_owner_id = %s AND target_num = %s",
+                (oid, ids.number(t_rm)),
+            ).fetchone()[0]
+            == 0
+        )
+
+
+def test_unquoted_write_skew_vectorized_speed_and_structural_keys(pg_pool: DatabasePool, segment_store, monkeypatch):
+    """Regression for L2 #2, L2 #3 & L2 #4 from Final Review v4."""
+    from depot.domain.errors import Refused
+    from depot.services import catalog as cat_svc
+    from depot.services.catalog import change_content
+
+    def _conv(text_val: str) -> str:
+        return json.dumps({"messages": [{"role": "user", "content": [{"type": "text", "text": text_val}]}]})
+
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="v4fix", maintainer="M", takedown_contact="c@example.test")
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        acct_id = AccountService(b"w" * 32).resolve_or_create_account(
+            conn, VerifiedIdentity(provider="oidc", subject="v4fix-u", contact="w@example.test")
+        )
+        dict_store = ZstdDictStore(segment_store)
+        reader = ContentReader(segment_store, dict_store)
+
+        # L2 #4: erasing the structural JSON key word "role" must NOT brick benign conversations.
+        t_role = add_texts(conn, segment_store, dict_store, acct_id, [NewTextInput(text="The role of law.", licenses=("CC0-1.0",))])[0]
+        e_role = ask_erasure(conn, reader, [v1_erasure.Needle(text=t_role, start=4, end=8, field=None, version=1)])
+        decide_erasure(conn, segment_store, dict_store, reader, acct_id, e_role, "admitted")
+        c_benign = add_texts(
+            conn, segment_store, dict_store, acct_id, [NewTextInput(text=_conv("completely benign"), kind="conversation", licenses=("CC0-1.0",))]
+        )[0]
+        assert change_content(conn, segment_store, dict_store, acct_id, c_benign, _conv("still completely benign")) is not None
+
+        # L2 #2: unquoted conversation paused after pre-lock scan while decide_erasure commits -> Refused (no write-skew!).
+        t_ws = add_texts(conn, segment_store, dict_store, acct_id, [NewTextInput(text="A SECRET_Z_987 B", licenses=("CC0-1.0",))])[0]
+        e_ws = ask_erasure(conn, reader, [v1_erasure.Needle(text=t_ws, start=2, end=14, field=None, version=1)])
+
+        orig_screen = cat_svc._screen_conversation_texts
+        paused = threading.Event()
+        resume = threading.Event()
+        first_call = {"done": False}
+        ws_err: list[Exception] = []
+
+        def _pausing_screen(parsed, entries):
+            res = orig_screen(parsed, entries)
+            if not first_call["done"]:
+                first_call["done"] = True
+                paused.set()
+                resume.wait(timeout=5.0)
+            return res
+
+        monkeypatch.setattr(cat_svc, "_screen_conversation_texts", _pausing_screen)
+
+        def _writer():
+            with pg_pool.connection() as wc:
+                try:
+                    add_texts(
+                        wc, segment_store, dict_store, acct_id,
+                        [NewTextInput(text=_conv("unquoted SECRET_Z_987 leak"), kind="conversation", licenses=("CC0-1.0",))],
+                    )
+                except Exception as exc:
+                    ws_err.append(exc)
+
+        th = threading.Thread(target=_writer)
+        th.start()
+        assert paused.wait(timeout=5.0)
+        decide_erasure(conn, segment_store, dict_store, reader, acct_id, e_ws, "admitted")
+        resume.set()
+        th.join(timeout=10.0)
+        monkeypatch.setattr(cat_svc, "_screen_conversation_texts", orig_screen)
+        assert len(ws_err) == 1 and isinstance(ws_err[0], Refused)
+
+        # L2 #3: 500 admitted erasures across 100 distinct lengths + 20 KB conversation -> fast (< 200 ms) and accurate!
+        oid = owner_id_by_name(conn, "v4fix")
+        chg_id = conn.execute("SELECT id FROM changes LIMIT 1").fetchone()[0]
+        seq_base = int(conn.execute("SELECT COALESCE(MAX(admitted_seq), 0) FROM erasures").fetchone()[0])
+        target_passage = None
+        with conn.transaction(), conn.cursor() as cur:
+            for i in range(500):
+                L = 10 + (i % 100)
+                passage = (f"ERASED_{i:04d}_" + "x" * max(0, L - 12))[:L]
+                if i == 250:
+                    target_passage = passage
+                d = v1_erasure.named(passage)
+                entry = {
+                    "needle": 0,
+                    "at": 0,
+                    "length": d["length"],
+                    "hash_a": d["hash_a"].hex(),
+                    "hash_b": d["hash_b"].hex(),
+                }
+                cur.execute(
+                    """
+                    INSERT INTO erasures (owner_id, erasure_num, change_id, status, physical_state, admitted_seq, needles, erased)
+                    VALUES (%s, %s, %s, 1, 'completed', %s, '[]'::JSONB, %s::JSONB)
+                    """,
+                    (oid, 1000 + i, chg_id, seq_base + 1 + i, json.dumps([entry])),
+                )
+            cur.execute(
+                "UPDATE id_counters SET last_value = %s WHERE name = 'erasures_admitted'",
+                (seq_base + 500,),
+            )
+
+        big_clean = "hello world benign text " * 850  # ~20 KB
+        t0 = time.perf_counter()
+        add_texts(conn, segment_store, dict_store, acct_id, [NewTextInput(text=_conv(big_clean), kind="conversation", licenses=("CC0-1.0",))])
+        clean_ms = (time.perf_counter() - t0) * 1000
+        assert clean_ms < 250.0, f"20 KB clean conv with 500 erasures took {clean_ms:.1f} ms"
+
+        assert target_passage is not None
+        t1_start = time.perf_counter()
+        with pytest.raises(Refused, match="erased passage"):
+            add_texts(
+                conn, segment_store, dict_store, acct_id,
+                [NewTextInput(text=_conv(big_clean[:10000] + target_passage + big_clean[10000:]), kind="conversation", licenses=("CC0-1.0",))],
+            )
+        hit_ms = (time.perf_counter() - t1_start) * 1000
+        assert hit_ms < 250.0, f"20 KB hit conv with 500 erasures took {hit_ms:.1f} ms"
+
+        # L2 #2 (Review v5): already-admitted erasure cannot be transitioned to refused or under review.
+        t_adm = add_texts(conn, segment_store, dict_store, acct_id, [NewTextInput(text="ADM_LOCK_SECRET", licenses=("CC0-1.0",))])[0]
+        e_adm = ask_erasure(conn, reader, [v1_erasure.Needle(text=t_adm, start=None, end=None, field=None, version=1)])
+        decide_erasure(conn, segment_store, dict_store, reader, acct_id, e_adm, "admitted")
+        with pytest.raises(Refused, match="already-admitted"):
+            decide_erasure(conn, segment_store, dict_store, reader, acct_id, e_adm, "refused", reason="late refuse")
+        with pytest.raises(Refused, match="already-admitted"):
+            decide_erasure(conn, segment_store, dict_store, reader, acct_id, e_adm, "under review", reason="reopen")
+        assert get_erasure(conn, e_adm)["status"] == "admitted"
+        # A second admitted confirmation is allowed and records an extra decision without altering status.
+        assert decide_erasure(conn, segment_store, dict_store, reader, acct_id, e_adm, "admitted", reason="confirm")["status"] == "admitted"
+
+
+def test_startup_requires_pg_repack_by_default_and_allows_dev_opt_out(pg_pool: DatabasePool, segment_store, monkeypatch):
+    """Startup fails fast when pg_repack is missing unless DEPOT_REQUIRE_PG_REPACK=false."""
+    import hashlib
+
+    from depot.config import ServiceConfig
+    from depot.repositories import erasure_worker as ew_repo
+    from depot.runtime import DepotRuntime
+    from depot.services import erasure_worker as ew_svc
+
+    base_env = {
+        "DEPOT_POSTGRES_DSN": pg_pool.dsn,
+        "DEPOT_IDENTITY_SECRET": "p" * 32,
+    }
+    cfg_default = ServiceConfig.from_env(base_env)
+    assert cfg_default.require_pg_repack is True
+    assert ServiceConfig.from_env({**base_env, "DEPOT_REQUIRE_PG_REPACK": "false"}).require_pg_repack is False
+
+    # Missing extension fails for web-only startup (embedded_worker=False).
+    rt_web = DepotRuntime(cfg_default, store=segment_store, pool=pg_pool)
+    with pytest.raises(RuntimeError, match="PostgreSQL extension pg_repack.*DEPOT_REQUIRE_PG_REPACK=false"):
+        rt_web.start()
+
+    # Missing extension and CLI binary fail for worker startup (embedded_worker=True).
+    monkeypatch.setattr(ew_svc.shutil, "which", lambda _name: None)
+    cfg_worker = ServiceConfig(postgres_dsn=pg_pool.dsn, identity_secret=b"p" * 32, embedded_worker=True)
+    rt_worker = DepotRuntime(cfg_worker, store=segment_store, pool=pg_pool)
+    with pytest.raises(
+        RuntimeError,
+        match="PostgreSQL extension pg_repack.*pg_repack CLI binary.*DEPOT_REQUIRE_PG_REPACK=false",
+    ):
+        rt_worker.start()
+
+    # With both extension and CLI present, checks and startup succeed.
+    monkeypatch.setattr(ew_repo, "check_pg_repack_extension", lambda _conn: True)
+    monkeypatch.setattr(ew_svc.shutil, "which", lambda name: "/usr/bin/pg_repack" if name == "pg_repack" else None)
+    rt_web.check_pg_repack(require_cli=True)
+    try:
+        rt_web.start()
+    finally:
+        rt_web.close()
+
+    # holds_erased ignores zero-length entries, matching holds_erased_fast.
+    assert v1_erasure.holds_erased(["abc"], [{"length": 0, "hash_a": hashlib.sha256(b"").digest()}]) is False

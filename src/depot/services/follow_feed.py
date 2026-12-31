@@ -7,13 +7,14 @@ import psycopg
 from pyroaring import FrozenBitMap
 
 from ..domain import ids
-from ..ports.segment_store import PartNotFound
 from ..repositories import follow_feed as repo
 from ..repositories.changes import advance_commit_seq, current_commit_seq
 from ..repositories.lookups import get_about, kind_names, owner_names
 from ..repositories.segment_reader import ContentReader
 
 FOLLOW_FORMAT_VERSION = 2
+DEFAULT_MAX_TOUCHED_TEXTS = 5_000
+DEFAULT_MAX_PARTS_RESPONSE_BYTES = 32 << 20  # 32 MiB
 
 
 def feed_head(conn: psycopg.Connection, *, seal: bool = False) -> dict:
@@ -37,6 +38,7 @@ def feed_changes(
     since_seq: int = 0,
     limit: int = 200,
     seal: bool = False,
+    max_touched_texts: int = DEFAULT_MAX_TOUCHED_TEXTS,
 ) -> dict:
     """Return sealed changes strictly after since_seq in monotonic commit_seq order."""
     if seal:
@@ -44,11 +46,33 @@ def feed_changes(
     limit = max(1, min(limit, 1000))
 
     sealed_rows = repo.fetch_sealed_changes_page(conn, since_seq, limit + 1)
-    has_more = len(sealed_rows) > limit
-    page = sealed_rows[:limit]
-    if not page:
+    if not sealed_rows:
         return {"events": [], "next_seq": int(since_seq), "has_more": False}
 
+    # Bound page size by total touched texts so one large mass decision cannot exceed HTTP limits.
+    selected_rows = []
+    touched_pairs: set[tuple[int, int]] = set()
+    truncated = False
+    for idx, row in enumerate(sealed_rows):
+        if len(selected_rows) >= limit:
+            truncated = True
+            break
+        cid = int(row[0])
+        ev_pairs = set(repo.fetch_touched_pairs_for_changes(conn, [cid]))
+        ev_decs = repo.fetch_decisions_for_changes(conn, [cid])
+        ev_dec_ids = [int(d[0]) for d in ev_decs]
+        for _did, oid, blob, _tc in repo.fetch_decision_targets_for_ids(conn, ev_dec_ids):
+            oid_i = int(oid)
+            for tnum in FrozenBitMap.deserialize(bytes(blob)):
+                ev_pairs.add((oid_i, int(tnum)))
+        if idx > 0 and len(touched_pairs | ev_pairs) > max_touched_texts:
+            truncated = True
+            break
+        selected_rows.append(row)
+        touched_pairs.update(ev_pairs)
+
+    has_more = truncated or len(sealed_rows) > len(selected_rows)
+    page = selected_rows
     change_ids = [int(r[0]) for r in page]
     next_seq = int(page[-1][3])
 
@@ -59,7 +83,6 @@ def feed_changes(
     dec_rows = repo.fetch_decisions_for_changes(conn, change_ids)
     dec_ids = [int(r[0]) for r in dec_rows]
     dec_targets_by_id: dict[int, list[dict]] = {}
-    touched_pairs: set[tuple[int, int]] = set()
     referenced_account_ids: set[int] = set()
 
     for did, oid, blob, tcount in repo.fetch_decision_targets_for_ids(conn, dec_ids):
@@ -71,8 +94,6 @@ def feed_changes(
                 "text_count": int(tcount),
             }
         )
-        for tnum in FrozenBitMap.deserialize(bytes(blob)):
-            touched_pairs.add((oid_i, int(tnum)))
 
     decisions_out = []
     for did, oid, dnum, chg_id, acct_id, status_code, made_at, reason in dec_rows:
@@ -94,7 +115,6 @@ def feed_changes(
         {"id": int(aid), "created_at": cat.isoformat()}
         for aid, cat in repo.fetch_opaque_accounts(conn, list(referenced_account_ids))
     ]
-    touched_pairs.update(repo.fetch_touched_pairs_for_changes(conn, change_ids))
 
     texts_out = []
     content_versions_out = []
@@ -170,6 +190,7 @@ def feed_changes(
             "needles": r[6],
             "erased": r[7],
             "removed_texts": r[8],
+            "cut_texts": r[11],
             "asked_at": r[9].isoformat(),
             "decided_at": None if r[10] is None else r[10].isoformat(),
         }
@@ -233,30 +254,42 @@ def feed_parts(
     conn: psycopg.Connection,
     reader: ContentReader,
     keys: Sequence[tuple[str, str]],
+    *,
+    max_response_bytes: int = DEFAULT_MAX_PARTS_RESPONSE_BYTES,
 ) -> list[dict]:
-    """Return base64 raw UTF-8 bytes of requested (text_id, sha256_hex) parts, or missing=True."""
+    """Return base64 raw UTF-8 bytes of requested (text_id, sha256_hex) parts via read_batch."""
     if not keys:
         return []
     o_id_by_name = {v: k for k, v in owner_names(conn).items()}
-    results: list[dict] = []
+    parsed_keys: list[tuple[str, str, tuple[int, int, bytes] | None]] = []
+    batch_keys: list[tuple[int, int, bytes]] = []
     for text_id, sha_hex in keys:
         oname = ids.owner(text_id)
         tnum = ids.number(text_id)
         oid = o_id_by_name.get(oname)
         if oid is None or tnum is None:
-            results.append({"id": text_id, "hash": sha_hex, "missing": True})
+            parsed_keys.append((text_id, sha_hex, None))
             continue
         try:
             digest = bytes.fromhex(sha_hex)
-            raw = reader.read_part(conn, oid, tnum, digest)
-        except (PartNotFound, ValueError):
+        except ValueError:
+            parsed_keys.append((text_id, sha_hex, None))
+            continue
+        pk = (oid, tnum, digest)
+        parsed_keys.append((text_id, sha_hex, pk))
+        batch_keys.append(pk)
+
+    raw_map = reader.read_batch(conn, batch_keys, ignore_missing=True) if batch_keys else {}
+    results: list[dict] = []
+    accumulated_bytes = 0
+    for text_id, sha_hex, pk in parsed_keys:
+        if pk is None or pk not in raw_map:
             results.append({"id": text_id, "hash": sha_hex, "missing": True})
             continue
-        results.append(
-            {
-                "id": text_id,
-                "hash": sha_hex,
-                "data_b64": base64.b64encode(raw).decode("ascii"),
-            }
-        )
+        raw = raw_map[pk]
+        b64_data = base64.b64encode(raw).decode("ascii")
+        if results and accumulated_bytes + len(b64_data) > max_response_bytes:
+            break
+        accumulated_bytes += len(b64_data)
+        results.append({"id": text_id, "hash": sha_hex, "data_b64": b64_data})
     return results

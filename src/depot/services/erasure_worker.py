@@ -1,6 +1,7 @@
 """LISTEN/NOTIFY RAM cache invalidation and physical erasure worker (zero SQL)."""
 
 import json
+import shutil
 import threading
 import uuid
 from collections.abc import Callable
@@ -33,6 +34,21 @@ VACUUM_FULL_FALLBACK_LIMIT_BYTES = 64 << 20  # 64 MiB
 
 SnapshotRewriter = Callable[[psycopg.Connection, SegmentStore, str, int], None]
 RepackRunner = Callable[[psycopg.Connection, str], str]
+
+
+def assert_pg_repack_available(conn: psycopg.Connection, *, require_cli: bool) -> None:
+    """Fail fast at startup when the pg_repack extension (or CLI on workers) is missing."""
+    missing: list[str] = []
+    if not repo.check_pg_repack_extension(conn):
+        missing.append("PostgreSQL extension pg_repack is not installed (run CREATE EXTENSION pg_repack)")
+    if require_cli and shutil.which("pg_repack") is None:
+        missing.append("pg_repack CLI binary is not available in PATH")
+    if missing:
+        raise RuntimeError(
+            "Missing required pg_repack dependency: "
+            + "; ".join(missing)
+            + ". Set DEPOT_REQUIRE_PG_REPACK=false only for local development."
+        )
 
 
 class CacheInvalidator:
@@ -95,6 +111,10 @@ class CacheInvalidator:
             conn: psycopg.Connection | None = None
             try:
                 conn = repo.open_listen_connection(self._dsn, self._channel)
+                # Drop any cached parts that may have been erased while LISTEN was disconnected.
+                self._reader.clear_cache()
+                if self._on_invalidate is not None:
+                    self._on_invalidate([])
                 with self._conn_lock:
                     self._conn = conn
                 self._ready.set()
@@ -122,6 +142,11 @@ class CacheInvalidator:
             data = json.loads(payload)
         except json.JSONDecodeError:
             self._reader.clear_cache()
+            return
+        if data.get("clear") is True:
+            self._reader.clear_cache()
+            if self._on_invalidate is not None:
+                self._on_invalidate([])
             return
         texts = data.get("texts")
         if not isinstance(texts, list):
@@ -151,6 +176,15 @@ class PhysicalErasureReport:
 MAX_SEGMENT_REWRITE_ATTEMPTS = 8
 
 
+def _finish_obsolete_segment(conn: psycopg.Connection, store: SegmentStore, segment_id: int, object_key: str) -> tuple[bool, bool]:
+    """Delete an obsolete segment object and mark its DB state deleted and tasks done."""
+    store.delete(object_key)
+    with conn.transaction():
+        repo.lock_segment_for_update(conn, segment_id)
+        repo.mark_segment_deleted_and_tasks_done(conn, segment_id)
+    return False, True
+
+
 def _rewrite_segment(
     conn: psycopg.Connection,
     store: SegmentStore,
@@ -162,22 +196,36 @@ def _rewrite_segment(
             seg_row = repo.fetch_segment_metadata(conn, segment_id)
             if seg_row is None or seg_row[3] == "deleted":
                 return False, False
-            old_key, level, dedicated, _state = seg_row[0], int(seg_row[1]), bool(seg_row[2]), seg_row[3]
-            captured_task_ids = repo.fetch_pending_segment_task_ids_for_segment(conn, segment_id)
-            captured_set = set(captured_task_ids)
-            surviving = repo.fetch_surviving_locations(conn, segment_id)
+            old_key, level, dedicated, state = seg_row[0], int(seg_row[1]), bool(seg_row[2]), seg_row[3]
+            if state == "obsolete":
+                captured_task_ids = []
+                captured_set = set()
+                surviving = []
+            else:
+                captured_task_ids = repo.fetch_pending_segment_task_ids_for_segment(conn, segment_id)
+                captured_set = set(captured_task_ids)
+                surviving = repo.fetch_surviving_locations(conn, segment_id)
+
+        if state == "obsolete":
+            return _finish_obsolete_segment(conn, store, segment_id, old_key)
 
         if not surviving:
+            obsolete_key: str | None = None
             with conn.transaction():
                 locked = repo.lock_segment_for_update(conn, segment_id)
                 if locked is None or locked[3] == "deleted":
                     return False, False
-                if repo.fetch_surviving_locations(conn, segment_id):
-                    continue
-                current_pending = repo.fetch_pending_segment_task_ids_for_segment(conn, segment_id)
-                if any(tid not in captured_set for tid in current_pending):
-                    continue
-                repo.mark_segment_obsolete(conn, segment_id)
+                if locked[3] == "obsolete":
+                    obsolete_key = locked[0]
+                else:
+                    if repo.fetch_surviving_locations(conn, segment_id):
+                        continue
+                    current_pending = repo.fetch_pending_segment_task_ids_for_segment(conn, segment_id)
+                    if any(tid not in captured_set for tid in current_pending):
+                        continue
+                    repo.mark_segment_obsolete(conn, segment_id)
+            if obsolete_key is not None:
+                return _finish_obsolete_segment(conn, store, segment_id, obsolete_key)
             store.delete(old_key)
             with conn.transaction():
                 repo.mark_segment_deleted_for_tasks(conn, segment_id, captured_task_ids)
@@ -224,31 +272,42 @@ def _rewrite_segment(
         retry = False
         new_seg_id: int | None = None
         aborted = False
-        with conn.transaction():
-            locked = repo.lock_segment_for_update(conn, segment_id)
-            if locked is None or locked[3] != "active":
-                aborted = True
-            else:
-                current_pending = repo.fetch_pending_segment_task_ids_for_segment(conn, segment_id)
-                if any(tid not in captured_set for tid in current_pending) or (
-                    repo.count_matching_locations(conn, segment_id, entries) != len(entries)
-                ):
+        obsolete_old_key: str | None = None
+        try:
+            with conn.transaction():
+                locked = repo.lock_segment_for_update(conn, segment_id)
+                if locked is None or locked[3] == "deleted":
+                    aborted = True
+                elif locked[3] == "obsolete":
+                    obsolete_old_key = locked[0]
+                elif locked[3] != "active":
                     retry = True
                 else:
-                    new_seg_id = repo.swap_segment_pointers(
-                        conn,
-                        old_segment_id=segment_id,
-                        object_key=stored.key,
-                        level=level,
-                        min_export_key=min_key,
-                        max_export_key=max_key,
-                        byte_size=stored.byte_size,
-                        part_count=len(entries),
-                        sha256=stored.sha256,
-                        dedicated=dedicated,
-                        entries=entries,
-                    )
+                    current_pending = repo.fetch_pending_segment_task_ids_for_segment(conn, segment_id)
+                    if any(tid not in captured_set for tid in current_pending) or (
+                        repo.count_matching_locations(conn, segment_id, entries) != len(entries)
+                    ):
+                        retry = True
+                    else:
+                        new_seg_id = repo.swap_segment_pointers(
+                            conn,
+                            old_segment_id=segment_id,
+                            object_key=stored.key,
+                            level=level,
+                            min_export_key=min_key,
+                            max_export_key=max_key,
+                            byte_size=stored.byte_size,
+                            part_count=len(entries),
+                            sha256=stored.sha256,
+                            dedicated=dedicated,
+                            entries=entries,
+                        )
+        except repo.SegmentSwapRace:
+            retry = True
 
+        if obsolete_old_key is not None:
+            store.delete(stored.key)
+            return _finish_obsolete_segment(conn, store, segment_id, obsolete_old_key)
         if aborted:
             store.delete(stored.key)
             return False, False
@@ -271,12 +330,17 @@ def _rewrite_segment(
 
 
 def sweep_obsolete_segments(conn: psycopg.Connection, store: SegmentStore) -> int:
-    """Retry deleting any segments stuck in state='obsolete' after a crash or S3 error."""
+    """Retry deleting any obsolete segments or snapshot objects stuck after a crash or S3 error."""
     deleted = 0
     for seg_id, obj_key in repo.fetch_obsolete_segments(conn):
         store.delete(obj_key)
         with conn.transaction():
             repo.mark_segment_deleted_and_tasks_done(conn, seg_id)
+        deleted += 1
+    for obj_id, obj_key in repo.fetch_obsolete_objects(conn):
+        store.delete(obj_key)
+        with conn.transaction():
+            repo.delete_obsolete_object(conn, obj_id)
         deleted += 1
     return deleted
 
@@ -307,55 +371,73 @@ def run_physical_erasure_pass(
             with conn.transaction():
                 repo.set_erasure_physical_state(conn, eid, "running")
 
-            for task_id, seg_id in repo.fetch_pending_segment_tasks(conn, eid):
-                rewritten, deleted_old = _rewrite_segment(conn, store, seg_id)
-                if not rewritten and not deleted_old:
-                    with conn.transaction():
-                        repo.mark_segment_task_skipped(conn, task_id)
-                if rewritten:
-                    report.segments_rewritten += 1
-                if deleted_old:
-                    report.segments_deleted += 1
+            try:
+                for task_id, seg_id in repo.fetch_pending_segment_tasks(conn, eid):
+                    rewritten, deleted_old = _rewrite_segment(conn, store, seg_id)
+                    if not rewritten and not deleted_old:
+                        with conn.transaction():
+                            repo.mark_segment_task_skipped(conn, task_id)
+                    if rewritten:
+                        report.segments_rewritten += 1
+                    if deleted_old:
+                        report.segments_deleted += 1
 
-            if snapshot_rewriter is not None:
-                for task_id, snap_id in repo.fetch_pending_snapshot_tasks(conn, eid):
-                    try:
-                        snapshot_rewriter(conn, store, snap_id, eid)
-                    except SnapshotFreezeInProgress:
-                        report.erasures_deferred += 1
+                if snapshot_rewriter is not None:
+                    for task_id, snap_id in repo.fetch_pending_snapshot_tasks(conn, eid):
+                        try:
+                            snapshot_rewriter(conn, store, snap_id, eid)
+                        except SnapshotFreezeInProgress:
+                            report.erasures_deferred += 1
+                            continue
+                        with conn.transaction():
+                            repo.mark_snapshot_task_done(conn, task_id)
+                        report.snapshots_rewritten += 1
+
+                for obj_id, obj_key in repo.fetch_obsolete_objects(conn, erasure_id=eid):
+                    store.delete(obj_key)
+                    with conn.transaction():
+                        repo.delete_obsolete_object(conn, obj_id)
+
+                for task_id, table_name in repo.fetch_pending_repack_tasks(conn, eid):
+                    if table_name not in REPACKABLE_TABLES:
+                        with conn.transaction():
+                            repo.mark_repack_task_failed(conn, task_id, f"disallowed table name {table_name!r}")
                         continue
+                    repo.vacuum_table(vac_conn, table_name)
                     with conn.transaction():
-                        repo.mark_snapshot_task_done(conn, task_id)
-                    report.snapshots_rewritten += 1
-
-            for task_id, table_name in repo.fetch_pending_repack_tasks(conn, eid):
-                if table_name not in REPACKABLE_TABLES:
-                    with conn.transaction():
-                        repo.mark_repack_task_failed(conn, task_id, f"disallowed table name {table_name!r}")
-                    continue
-                repo.vacuum_table(vac_conn, table_name)
-                with conn.transaction():
-                    repo.mark_repack_task_vacuumed(conn, task_id)
-                method = (
-                    repack_runner(vac_conn, table_name)
-                    if repack_runner is not None
-                    else repo.run_default_repack(
-                        vac_conn, table_name, full_limit_bytes=VACUUM_FULL_FALLBACK_LIMIT_BYTES
+                        repo.mark_repack_task_vacuumed(conn, task_id)
+                    method = (
+                        repack_runner(vac_conn, table_name)
+                        if repack_runner is not None
+                        else repo.run_default_repack(
+                            vac_conn, table_name, full_limit_bytes=VACUUM_FULL_FALLBACK_LIMIT_BYTES
+                        )
                     )
-                )
-                with conn.transaction():
-                    repo.mark_repack_task_done(conn, task_id, method)
-                report.repack_methods[table_name] = method
+                    report.repack_methods[table_name] = method
+                    with conn.transaction():
+                        if method.startswith("vacuum_only_") and method != "vacuum_only_no_relations":
+                            repo.mark_repack_task_failed(
+                                conn, task_id, f"physical page rewrite incomplete: {method}"
+                            )
+                        else:
+                            repo.mark_repack_task_done(conn, task_id, method)
 
-            remaining_seg, remaining_snap, remaining_repack = repo.count_remaining_tasks(conn, eid)
-            if remaining_seg == 0 and remaining_snap == 0 and remaining_repack == 0:
-                with conn.transaction():
-                    repo.set_erasure_physical_state(conn, eid, "completed", completed=True)
-                report.erasures_completed += 1
-            else:
-                with conn.transaction():
-                    repo.set_erasure_physical_state(conn, eid, "pending")
-                report.erasures_still_pending += 1
+                remaining_seg, remaining_snap, remaining_repack, remaining_obs = repo.count_remaining_tasks(conn, eid)
+                if remaining_seg == 0 and remaining_snap == 0 and remaining_repack == 0 and remaining_obs == 0:
+                    with conn.transaction():
+                        repo.set_erasure_physical_state(conn, eid, "completed", completed=True)
+                    report.erasures_completed += 1
+                else:
+                    with conn.transaction():
+                        repo.set_erasure_physical_state(conn, eid, "pending")
+                    report.erasures_still_pending += 1
+            except BaseException:
+                try:
+                    with conn.transaction():
+                        repo.set_erasure_physical_state(conn, eid, "pending")
+                except Exception:
+                    pass
+                raise
     finally:
         if own_vac_conn and vac_conn is not None and not vac_conn.closed:
             vac_conn.close()

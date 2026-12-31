@@ -1,19 +1,19 @@
 # Local development Compose stack for wic-depot v2:
-# PostgreSQL 17 + RustFS (S3) + single depot container with embedded worker thread.
+# PostgreSQL 19 + RustFS (S3) + single depot container with embedded worker thread.
 # Run directly with: docker compose -f compose.dev.yaml up -d --build
 # Production deployment configuration lives outside this repository.
 name: wic-depot-dev
 
 services:
   postgres:
-    image: postgres:17-alpine
+    image: postgres:19-alpine
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-depot}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-depot}
       POSTGRES_DB: ${POSTGRES_DB:-depot}
     ports: ["127.0.0.1:${POSTGRES_PORT:-5432}:5432"]
-    volumes: ["pg-data:/var/lib/postgresql/data"]
+    volumes: ["pg-data:/var/lib/postgresql"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-depot} -d ${POSTGRES_DB:-depot}"]
       interval: 5s
@@ -68,6 +68,7 @@ services:
       DEPOT_S3_AUTO_CREATE_BUCKET: ${DEPOT_S3_AUTO_CREATE_BUCKET:-true}
       DEPOT_EMBEDDED_WORKER: ${DEPOT_EMBEDDED_WORKER:-true}
       DEPOT_COOKIE_SECURE: ${DEPOT_COOKIE_SECURE:-false}
+      DEPOT_REQUIRE_PG_REPACK: ${DEPOT_REQUIRE_PG_REPACK:-false}
       DEPOT_OIDC_ISSUER: ${DEPOT_OIDC_ISSUER:-}
       DEPOT_OIDC_CLIENT_ID: ${DEPOT_OIDC_CLIENT_ID:-}
       DEPOT_OIDC_CLIENT_SECRET: ${DEPOT_OIDC_CLIENT_SECRET:-}

@@ -108,6 +108,7 @@ class ContentReader:
         *,
         coalesce_gap: int = DEFAULT_COALESCE_GAP,
         max_coalesced: int = DEFAULT_MAX_COALESCED,
+        ignore_missing: bool = False,
     ) -> dict[PartKey, bytes]:
         """Read and decompress a batch of parts, coalescing nearby segment byte ranges."""
         normalized: list[PartKey] = list(dict.fromkeys((int(o), int(n), bytes(h)) for o, n, h in keys))
@@ -171,9 +172,10 @@ class ContentReader:
                     raise PartNotFound(f"segment metadata missing for part {key[0]}-{key[1]}:{key[2].hex()}")
                 seg_groups[object_key].append((int(offset), int(length), key, codec, did))
 
-        for key in missing:
-            if key not in found_keys:
-                raise PartNotFound(f"content part not found: {key[0]}-{key[1]}:{key[2].hex()}")
+        if not ignore_missing:
+            for key in missing:
+                if key not in found_keys:
+                    raise PartNotFound(f"content part not found: {key[0]}-{key[1]}:{key[2].hex()}")
 
         for object_key, items in seg_groups.items():
             items.sort(key=lambda item: item[0])

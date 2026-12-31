@@ -43,6 +43,7 @@ def _make_runtime(pg_dsn: str, segment_store, pg_pool, *, sent_codes: list[tuple
         postgres_dsn=pg_dsn,
         identity_secret=secret,
         cookie_secure=False,
+        require_pg_repack=False,
         public_url="http://127.0.0.1:8000",
         allowed_hosts=frozenset({"localhost", "127.0.0.1", "testserver"}),
         request_bytes=64 * 1024,
@@ -431,6 +432,7 @@ def test_playwright_ui_login_search_and_partial_job(pg_dsn, pg_pool, tmp_path):
         "DEPOT_SEGMENT_BACKEND": "local",
         "DEPOT_SEGMENTS_DIR": str(seg_dir),
         "DEPOT_COOKIE_SECURE": "false",
+        "DEPOT_REQUIRE_PG_REPACK": "false",
     }
     proc = subprocess.Popen(
         [
@@ -533,27 +535,38 @@ def test_playwright_ui_login_search_and_partial_job(pg_dsn, pg_pool, tmp_path):
             proc.wait(timeout=5)
 
 
-def test_embedded_worker_runs_jobs_and_maintenance_inside_web_process(pg_dsn, pg_pool, segment_store):
-    """With DEPOT_EMBEDDED_WORKER=true, depot serve runs queued jobs and maintenance in a daemon thread."""
+def test_embedded_worker_runs_jobs_and_maintenance_inside_web_process(pg_dsn, pg_pool, tmp_path):
+    """With DEPOT_EMBEDDED_WORKER=true, depot serve runs jobs & maintenance on a dedicated no-timeout pool."""
     from fastapi.testclient import TestClient
 
     from depot.ports import VerifiedIdentity
+    from depot.repositories.database import MAINTENANCE_LOCK_KEY, advisory_unlock, try_advisory_lock
     from depot.services.snapshot_freeze import read_frozen_manifest
+    from depot.worker import run_maintenance_tick
 
-    sent_codes: list[tuple[str, str]] = []
     secret = b"emb-worker-test-secret-32-bytes!"
-    otp = EmailOtpAuthProvider(secret, sink=lambda addr, code: sent_codes.append((addr, code)))
-    cfg = ServiceConfig(
-        postgres_dsn=pg_dsn,
-        identity_secret=secret,
-        cookie_secure=False,
-        public_url="http://127.0.0.1:8000",
-        allowed_hosts=frozenset({"localhost", "127.0.0.1", "testserver"}),
-        embedded_worker=True,
-        worker_poll_seconds=0.05,
-        worker_maintenance_seconds=0.2,
+    seg_dir = tmp_path / "emb-segments"
+    cfg = ServiceConfig.from_env(
+        {
+            "DEPOT_POSTGRES_DSN": pg_dsn,
+            "DEPOT_IDENTITY_SECRET": secret.decode("utf-8"),
+            "DEPOT_SEGMENT_BACKEND": "local",
+            "DEPOT_SEGMENTS_DIR": str(seg_dir),
+            "DEPOT_COOKIE_SECURE": "false",
+            "DEPOT_REQUIRE_PG_REPACK": "false",
+            "DEPOT_URL": "http://127.0.0.1:8000",
+            "DEPOT_EMBEDDED_WORKER": "true",
+            "DEPOT_WORKER_POLL_SECONDS": "0.05",
+            "DEPOT_WORKER_MAINTENANCE_SECONDS": "0.15",
+        }
     )
-    rt = DepotRuntime(cfg, store=segment_store, pool=pg_pool, otp_provider=otp)
+    assert cfg.embedded_worker is True
+    sent_codes: list[tuple[str, str]] = []
+    otp = EmailOtpAuthProvider(secret, sink=lambda addr, code: sent_codes.append((addr, code)))
+    # Omit pool= so DepotRuntime creates its own dedicated no-timeout worker_pool!
+    rt = DepotRuntime(cfg, otp_provider=otp, statement_timeout_ms=5000)
+    assert rt._owns_worker_pool is True
+    assert rt.worker_pool is not rt.pool
 
     with pg_pool.connection() as conn:
         init_depot(conn, name="embtest", maintainer="M", takedown_contact="c@example.test")
@@ -562,7 +575,7 @@ def test_embedded_worker_runs_jobs_and_maintenance_inside_web_process(pg_dsn, pg
             conn, VerifiedIdentity(provider="oidc", subject="emb-sub", contact="emb@example.test")
         )
         t1 = add_texts(
-            conn, segment_store, rt.dict_store, aid, [NewTextInput(text="Embedded worker sample.", licenses=("CC0-1.0",))]
+            conn, rt.store, rt.dict_store, aid, [NewTextInput(text="Embedded worker sample.", licenses=("CC0-1.0",))]
         )[0]
         decide_texts(conn, aid, "admitted", [t1], reason="ok")
         snap = create_snapshot(conn, note="embedded")
@@ -570,6 +583,11 @@ def test_embedded_worker_runs_jobs_and_maintenance_inside_web_process(pg_dsn, pg
     with TestClient(create_app(rt)) as client:
         assert rt._embedded_worker is not None
         assert rt._embedded_worker.is_alive
+
+        # L2 #5: sizes characters cap must reject > 1,000,000 with 400 invalid.
+        bad_chars = client.get(f"/api/snapshots/{snap['id']}/sizes?characters=2000000")
+        assert bad_chars.status_code == 400
+        assert bad_chars.json()["code"] == "invalid"
 
         assert client.post("/api/auth/otp/start", json={"email": "emb@example.test"}).status_code == 200
         code = sent_codes[-1][1]
@@ -579,18 +597,38 @@ def test_embedded_worker_runs_jobs_and_maintenance_inside_web_process(pg_dsn, pg
         assert freeze_r.status_code == 202
         job_id = freeze_r.json()["id"]
 
-        # Do NOT call run_worker_once manually: the embedded daemon thread must complete the job.
+        # Wait for BOTH the queued job AND a periodic maintenance tick (commit_seq sealed & count_deltas flushed).
         deadline = time.monotonic() + 5.0
         state = None
+        sealed_ok = False
         while time.monotonic() < deadline:
             state = client.get(f"/api/jobs/{job_id}").json()["state"]
-            if state == "done":
+            with pg_pool.connection() as conn:
+                pending_deltas = conn.execute("SELECT count(*) FROM count_deltas").fetchone()[0]
+                seq_val = conn.execute("SELECT last_seq FROM commit_seq_state").fetchone()[0]
+                sealed_ok = pending_deltas == 0 and int(seq_val) > 0
+            if state == "done" and sealed_ok:
                 break
             time.sleep(0.05)
         assert state == "done", f"embedded worker did not complete job {job_id} in time (state={state})"
+        assert sealed_ok, "embedded worker did not run a maintenance tick (commit_seq / count_deltas)"
 
         with pg_pool.connection() as conn:
-            manifest = read_frozen_manifest(conn, segment_store, snap["id"])
+            manifest = read_frozen_manifest(conn, rt.store, snap["id"])
             assert manifest["row_count"] == 1
+
+            # Verify non-blocking MAINTENANCE_LOCK_KEY causes run_maintenance_tick to skip cleanly.
+            lock_deadline = time.monotonic() + 2.0
+            locked = False
+            while time.monotonic() < lock_deadline:
+                if try_advisory_lock(conn, MAINTENANCE_LOCK_KEY):
+                    locked = True
+                    break
+                time.sleep(0.02)
+            assert locked, "could not acquire MAINTENANCE_LOCK_KEY within 2s"
+            try:
+                assert run_maintenance_tick(rt) == {"skipped": True}
+            finally:
+                advisory_unlock(conn, MAINTENANCE_LOCK_KEY)
 
     assert rt._embedded_worker is None

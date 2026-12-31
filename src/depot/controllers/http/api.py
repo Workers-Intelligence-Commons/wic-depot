@@ -148,7 +148,7 @@ class _NeedleBody(BaseModel):
 class _AskErasureBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     reason: str | None = None
-    needles: list[_NeedleBody] = Field(min_length=1, max_length=1000)
+    needles: list[_NeedleBody] = Field(min_length=1, max_length=100)
 
 
 class _DecideErasureBody(BaseModel):
@@ -495,7 +495,7 @@ def build_api_router(runtime: DepotRuntime) -> APIRouter:
         snapshot_id: str,
         after: int | None = Query(default=None, ge=0),
         limit: int = Query(default=50, ge=1, le=200),
-        characters: int | None = Query(default=200_000, ge=1),
+        characters: int | None = Query(default=200_000, ge=1, le=1_000_000),
         descending: bool = True,
     ):
         with runtime.pool.connection() as conn:

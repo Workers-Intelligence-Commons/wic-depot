@@ -30,8 +30,9 @@ def fetch_current_rows_by_pairs(cur, pairs: Sequence[tuple[int, int]]) -> list[t
     """Fetch and FOR UPDATE lock texts_current rows for (owner_id, text_num) pairs."""
     if not pairs:
         return []
-    owners = [p[0] for p in pairs]
-    nums = [p[1] for p in pairs]
+    ordered = sorted(set((int(o), int(n)) for o, n in pairs))
+    owners = [p[0] for p in ordered]
+    nums = [p[1] for p in ordered]
     return cur.execute(
         """
         SELECT
@@ -40,10 +41,112 @@ def fetch_current_rows_by_pairs(cur, pairs: Sequence[tuple[int, int]]) -> list[t
             t.notice_id, t.title, t.authors, t.address, t.tags, t.decision_ids
         FROM unnest(%s::SMALLINT[], %s::BIGINT[]) AS q(owner_id, text_num)
         JOIN texts_current t ON t.owner_id = q.owner_id AND t.text_num = q.text_num
+        ORDER BY t.owner_id, t.text_num
         FOR UPDATE OF t
         """,
         (owners, nums),
     ).fetchall()
+
+
+def fetch_text_kind_name(conn: psycopg.Connection, text_id: str) -> tuple[int, int, str] | None:
+    """Look up (owner_id, text_num, kind_name) for a text_id without locking."""
+    owner_name = ids.owner(text_id)
+    text_num = ids.number(text_id)
+    if text_num is None or text_num < 0 or text_id != ids.make(owner_name, text_num):
+        return None
+    row = conn.execute(
+        """
+        SELECT t.owner_id, t.text_num, k.name
+        FROM texts_current t
+        JOIN owners o ON o.id = t.owner_id
+        JOIN kinds k ON k.id = t.kind_id
+        WHERE o.name = %s AND t.text_num = %s
+        """,
+        (owner_name, text_num),
+    ).fetchone()
+    if row is None:
+        return None
+    return int(row[0]), int(row[1]), str(row[2])
+
+
+def resolve_quote_target_pairs(cur, content_json: str) -> list[tuple[int, int]]:
+    """Return sorted unique (owner_id, text_num) pairs quoted by a conversation JSON payload."""
+    parsed = json.loads(content_json)
+    targets = quotes.quoted(parsed)
+    if not targets:
+        return []
+    owner_cache: dict[str, int | None] = {}
+    pairs: set[tuple[int, int]] = set()
+    for target_id in targets:
+        o_name = ids.owner(target_id)
+        t_num = ids.number(target_id)
+        if t_num is None:
+            continue
+        if o_name not in owner_cache:
+            row = cur.execute("SELECT id FROM owners WHERE name = %s", (o_name,)).fetchone()
+            owner_cache[o_name] = None if row is None else int(row[0])
+        oid = owner_cache[o_name]
+        if oid is not None:
+            pairs.add((oid, int(t_num)))
+    return sorted(pairs)
+
+
+def lock_texts_for_share(cur, pairs: Sequence[tuple[int, int]]) -> None:
+    """Lock texts_current rows FOR SHARE in deterministic ascending (owner_id, text_num) order."""
+    if not pairs:
+        return
+    ordered = sorted(set((int(o), int(n)) for o, n in pairs))
+    owners = [p[0] for p in ordered]
+    nums = [p[1] for p in ordered]
+    cur.execute(
+        """
+        SELECT t.owner_id, t.text_num
+        FROM unnest(%s::SMALLINT[], %s::BIGINT[]) AS q(owner_id, text_num)
+        JOIN texts_current t ON t.owner_id = q.owner_id AND t.text_num = q.text_num
+        ORDER BY t.owner_id, t.text_num
+        FOR SHARE OF t
+        """,
+        (owners, nums),
+    ).fetchall()
+
+
+def lock_text_and_quoted_targets(
+    cur,
+    self_pair: tuple[int, int],
+    quoted_pairs: Sequence[tuple[int, int]],
+) -> list[tuple]:
+    """Lock self_pair (FOR UPDATE) and quoted_pairs (FOR SHARE) in strict ascending order.
+
+    Returns a single-element list with self_pair's texts_current row, or [] if missing.
+    """
+    self_key = (int(self_pair[0]), int(self_pair[1]))
+    all_pairs = sorted({self_key} | {(int(o), int(n)) for o, n in quoted_pairs})
+    self_row: tuple | None = None
+    for pair in all_pairs:
+        if pair == self_key:
+            self_row = cur.execute(
+                """
+                SELECT
+                    t.owner_id, t.text_num, t.revision, t.change_id, t.status, t.kind_id,
+                    t.content_version, t.content_length, t.content_bytes, t.licenses,
+                    t.notice_id, t.title, t.authors, t.address, t.tags, t.decision_ids
+                FROM texts_current t
+                WHERE t.owner_id = %s AND t.text_num = %s
+                FOR UPDATE OF t
+                """,
+                pair,
+            ).fetchone()
+        else:
+            cur.execute(
+                """
+                SELECT t.owner_id, t.text_num
+                FROM texts_current t
+                WHERE t.owner_id = %s AND t.text_num = %s
+                FOR SHARE OF t
+                """,
+                pair,
+            ).fetchone()
+    return [] if self_row is None else [self_row]
 
 
 def insert_decision_row(
@@ -479,7 +582,13 @@ def index_quotes(cur, conv_owner_id: int, conv_num: int, version: int, content_j
         (conv_owner_id, conv_num, version),
     )
     parsed = json.loads(content_json)
-    targets = quotes.quoted(parsed)
+    targets = sorted(
+        {
+            block["source"]
+            for block in quotes.excerpts(parsed)
+            if any(block["selector"].get(k) for k in ("exact", "prefix", "suffix"))
+        }
+    )
     if not targets:
         return
     owner_cache: dict[str, int] = {}

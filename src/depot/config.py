@@ -52,6 +52,7 @@ class ServiceConfig:
     worker_poll_seconds: float = 0.5
     worker_maintenance_seconds: float = 5.0
     auto_migrate: bool = False
+    require_pg_repack: bool = True
     compact_min_bytes: int = 64 << 20
 
     @classmethod
@@ -137,6 +138,7 @@ class ServiceConfig:
             worker_poll_seconds=float(src.get("DEPOT_WORKER_POLL_SECONDS") or "0.5"),
             worker_maintenance_seconds=float(src.get("DEPOT_WORKER_MAINTENANCE_SECONDS") or "5.0"),
             auto_migrate=_parse_bool(src.get("DEPOT_AUTO_MIGRATE"), False),
+            require_pg_repack=_parse_bool(src.get("DEPOT_REQUIRE_PG_REPACK"), True),
             compact_min_bytes=int(src.get("DEPOT_COMPACT_MIN_BYTES") or str(64 << 20)),
         )
 

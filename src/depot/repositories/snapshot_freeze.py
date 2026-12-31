@@ -35,9 +35,10 @@ def mark_frozen_building(
     snapshot_pk: int,
     snapshot_id: str,
     format_version: int,
-) -> None:
+) -> bool:
+    """Transition snapshot freeze state to 'building'. Returns True if it replaced a ready archive."""
     prev_marker = conn.execute(
-        "SELECT manifest_key FROM frozen_snapshots WHERE snapshot_id = %s",
+        "SELECT manifest_key, state FROM frozen_snapshots WHERE snapshot_id = %s FOR UPDATE",
         (snapshot_pk,),
     ).fetchone()
     if prev_marker is None:
@@ -51,11 +52,49 @@ def mark_frozen_building(
             """,
             (snapshot_pk, format_version, f"building:{snapshot_id}", b"\x00" * 32),
         )
-    else:
+        return False
+    conn.execute(
+        "UPDATE frozen_snapshots SET state = 'building' WHERE snapshot_id = %s",
+        (snapshot_pk,),
+    )
+    return not str(prev_marker[0]).startswith("building:") and str(prev_marker[1]) == "ready"
+
+
+def revert_frozen_building(conn: psycopg.Connection, snapshot_pk: int, *, had_existing_ready: bool) -> None:
+    """Restore a snapshot's previous state when freeze_snapshot fails before commit."""
+    if had_existing_ready:
         conn.execute(
-            "UPDATE frozen_snapshots SET state = 'building' WHERE snapshot_id = %s",
+            "UPDATE frozen_snapshots SET state = 'ready' WHERE snapshot_id = %s AND state = 'building'",
             (snapshot_pk,),
         )
+    else:
+        conn.execute(
+            "DELETE FROM frozen_snapshots WHERE snapshot_id = %s AND state = 'building'",
+            (snapshot_pk,),
+        )
+
+
+def record_obsolete_objects(
+    conn_or_cur,
+    object_keys: Sequence[str],
+    *,
+    erasure_id: int | None = None,
+) -> None:
+    """Durably track superseded snapshot shard/manifest object keys until deleted from store."""
+    for key in dict.fromkeys(object_keys):
+        conn_or_cur.execute(
+            """
+            INSERT INTO obsolete_objects (object_key, erasure_id)
+            VALUES (%s, %s)
+            ON CONFLICT (object_key) DO UPDATE
+            SET erasure_id = COALESCE(obsolete_objects.erasure_id, EXCLUDED.erasure_id)
+            """,
+            (key, erasure_id),
+        )
+
+
+def delete_obsolete_object_by_key(conn: psycopg.Connection, object_key: str) -> None:
+    conn.execute("DELETE FROM obsolete_objects WHERE object_key = %s", (object_key,))
 
 
 def fetch_licenses_payload(conn: psycopg.Connection, codes: Sequence[str]) -> dict[str, dict]:
@@ -152,12 +191,64 @@ def fetch_frozen_manifest_ref(conn: psycopg.Connection, snapshot_pk: int) -> tup
     return None if row is None else (row[0], bytes(row[1]))
 
 
-def has_pending_erasure_tasks_for_snapshot(conn: psycopg.Connection, snapshot_id: str) -> bool:
+def fetch_max_admitted_erasure_seq(conn: psycopg.Connection) -> int:
     row = conn.execute(
-        "SELECT 1 FROM erasure_snapshot_tasks WHERE snapshot_id = %s AND state = 'pending' LIMIT 1",
-        (snapshot_id,),
+        "SELECT COALESCE(MAX(admitted_seq), 0) FROM erasures WHERE status = 1"
     ).fetchone()
-    return row is not None
+    return int(row[0]) if row else 0
+
+
+def lock_frozen_snapshot_for_update(
+    conn: psycopg.Connection,
+    snapshot_pk: int,
+) -> tuple[str, bytes, str] | None:
+    row = conn.execute(
+        "SELECT manifest_key, manifest_sha256, state FROM frozen_snapshots WHERE snapshot_id = %s FOR UPDATE",
+        (snapshot_pk,),
+    ).fetchone()
+    return None if row is None else (str(row[0]), bytes(row[1]), str(row[2]))
+
+
+def find_snapshot_shards_covering_keys(
+    conn: psycopg.Connection,
+    snapshot_pk: int,
+    export_keys: Sequence[int],
+) -> list[tuple[str, int]]:
+    """Return distinct ready Parquet shards of snapshot_pk covering any export_key in export_keys."""
+    if not export_keys:
+        return []
+    rows = conn.execute(
+        """
+        SELECT DISTINCT fss.shard_index, fss.object_key, fss.byte_size
+        FROM frozen_snapshots fs
+        JOIN frozen_snapshot_shards fss ON fss.snapshot_id = fs.snapshot_id
+        JOIN unnest(%s::BIGINT[]) AS q(ek) ON fss.min_export_key <= q.ek AND fss.max_export_key >= q.ek
+        WHERE fs.snapshot_id = %s AND fs.state = 'ready'
+        ORDER BY fss.shard_index
+        """,
+        (sorted(set(int(k) for k in export_keys)), snapshot_pk),
+    ).fetchall()
+    return [(str(key), int(sz)) for _idx, key, sz in rows]
+
+
+def find_ready_shards_covering_export_key(
+    conn: psycopg.Connection,
+    export_key: int,
+) -> list[tuple[str, int]]:
+    """Return ready Parquet shards across all snapshots covering export_key, newest first."""
+    rows = conn.execute(
+        """
+        SELECT fss.object_key, fss.byte_size
+        FROM frozen_snapshots fs
+        JOIN frozen_snapshot_shards fss ON fss.snapshot_id = fs.snapshot_id
+        WHERE fs.state = 'ready'
+          AND fss.min_export_key <= %s
+          AND fss.max_export_key >= %s
+        ORDER BY fs.frozen_at DESC, fss.shard_index
+        """,
+        (int(export_key), int(export_key)),
+    ).fetchall()
+    return [(str(key), int(sz)) for key, sz in rows]
 
 
 def fetch_affected_frozen_snapshot_ids(

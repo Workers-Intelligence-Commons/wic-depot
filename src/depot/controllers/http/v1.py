@@ -137,7 +137,7 @@ def build_v1_router(runtime: DepotRuntime) -> APIRouter:
     @router.post("/snapshots/{snapshot}/texts")
     def snap_texts(request: Request, snapshot: str, body: _TextIdsBody):
         with runtime.pool.connection() as conn:
-            out = pub.get_snapshot_texts(conn, snapshot, body.ids)
+            out = pub.get_snapshot_texts(conn, snapshot, body.ids, store=runtime.store)
         return maybe_zstd_response(request, json.dumps(out).encode("utf-8"), "application/json")
 
     @router.post("/snapshots/{snapshot}/held")
@@ -209,7 +209,7 @@ def build_v1_router(runtime: DepotRuntime) -> APIRouter:
     def find_credits(request: Request, body: _RevisionsBody):
         asked = [(item.id, item.revision) for item in body.asked]
         with runtime.pool.connection() as conn:
-            out = pub.find_credits(conn, asked)
+            out = pub.find_credits(conn, asked, store=runtime.store)
         return maybe_zstd_response(request, json.dumps(out).encode("utf-8"), "application/json")
 
     @router.post("/licenses")

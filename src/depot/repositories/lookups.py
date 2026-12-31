@@ -50,7 +50,7 @@ def init_depot(
             ).fetchone()
             if row["id"] == kinds.PLAIN and int(inserted[0]) != PLAIN_KIND_ID:
                 raise Refused(f"expected plain kind id to be {PLAIN_KIND_ID}, got {inserted[0]}")
-        for counter in ("texts", "decisions", "notices", "erasures", "snapshots"):
+        for counter in ("texts", "decisions", "notices", "erasures", "erasures_admitted", "snapshots"):
             conn.execute(
                 "INSERT INTO id_counters (name, last_value) VALUES (%s, 0) ON CONFLICT (name) DO NOTHING",
                 (counter,),

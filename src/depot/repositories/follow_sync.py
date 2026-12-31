@@ -8,8 +8,10 @@ from pyroaring import FrozenBitMap
 
 from ..domain import ids
 from ..domain.status import status_to_str
+from . import catalog as catalog_repo
+from . import erasures as erasures_repo
 from .counts import CountDelta
-from .lookups import ensure_owner, ensure_score_name, ensure_tag, next_id
+from .lookups import ensure_history_partition, ensure_owner, ensure_score_name, ensure_tag, next_id
 
 
 def last_pull_seq(conn: psycopg.Connection, local_owner_id: int) -> int:
@@ -107,19 +109,49 @@ def sync_notices(cur: psycopg.Cursor, notices: list[dict], pull_change_id: int) 
     return {int(n["id"]): notice_pk_by_key[(n["owner"], int(n["notice_num"]))] for n in notices}
 
 
+def resolve_existing_pairs_by_ids(cur: psycopg.Cursor, text_ids: set[str]) -> list[tuple[int, int]]:
+    """Resolve entity IDs to existing local (owner_id, text_num) pairs without creating owners."""
+    if not text_ids:
+        return []
+    owner_cache: dict[str, int | None] = {}
+    pairs: set[tuple[int, int]] = set()
+    for tid in text_ids:
+        o_name = ids.owner(tid)
+        t_num = ids.number(tid)
+        if t_num is None:
+            continue
+        if o_name not in owner_cache:
+            row = cur.execute("SELECT id FROM owners WHERE name = %s", (o_name,)).fetchone()
+            owner_cache[o_name] = None if row is None else int(row[0])
+        oid = owner_cache[o_name]
+        if oid is not None:
+            pairs.add((oid, int(t_num)))
+    return sorted(pairs)
+
+
 def upsert_follower_erasure(cur: psycopg.Cursor, er: dict, pull_change_id: int) -> int:
     e_oid = ensure_owner(cur, er["owner"])
+    incoming_cuts = sorted(set(er.get("cut_texts") or []))
     er_row = cur.execute(
         """
         INSERT INTO erasures (
             owner_id, erasure_num, change_id, status, physical_state,
-            admitted_seq, reason, needles, erased, removed_texts, asked_at, decided_at
+            admitted_seq, reason, needles, erased, removed_texts, cut_texts, asked_at, decided_at
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s::JSONB, %s::JSONB, %s::JSONB, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s::JSONB, %s::JSONB, %s::JSONB, %s::JSONB, %s, %s)
         ON CONFLICT (owner_id, erasure_num) DO UPDATE SET
             status = EXCLUDED.status,
             erased = EXCLUDED.erased,
             removed_texts = EXCLUDED.removed_texts,
+            cut_texts = COALESCE(
+                (
+                    SELECT jsonb_agg(DISTINCT val ORDER BY val)
+                    FROM jsonb_array_elements_text(
+                        COALESCE(erasures.cut_texts, '[]'::JSONB) || COALESCE(EXCLUDED.cut_texts, '[]'::JSONB)
+                    ) AS val
+                ),
+                '[]'::JSONB
+            ),
             decided_at = EXCLUDED.decided_at,
             admitted_seq = COALESCE(erasures.admitted_seq, EXCLUDED.admitted_seq)
         RETURNING id
@@ -135,6 +167,7 @@ def upsert_follower_erasure(cur: psycopg.Cursor, er: dict, pull_change_id: int) 
             json.dumps(er["needles"]),
             None if er["erased"] is None else json.dumps(er["erased"]),
             json.dumps(er["removed_texts"] or []),
+            json.dumps(incoming_cuts),
             er["asked_at"],
             er["decided_at"],
         ),
@@ -143,9 +176,24 @@ def upsert_follower_erasure(cur: psycopg.Cursor, er: dict, pull_change_id: int) 
 
 
 def ensure_erasure_admitted_seq(cur: psycopg.Cursor, erasure_pk: int) -> None:
+    row = cur.execute("SELECT admitted_seq FROM erasures WHERE id = %s FOR UPDATE", (erasure_pk,)).fetchone()
+    if row is not None and row[0] is not None:
+        return
+    seq = next_id(cur, "erasures_admitted")
     cur.execute(
-        "UPDATE erasures SET admitted_seq = COALESCE(admitted_seq, nextval('erasures_admitted_seq')) WHERE id = %s",
-        (erasure_pk,),
+        "UPDATE erasures SET admitted_seq = %s WHERE id = %s AND admitted_seq IS NULL",
+        (seq, erasure_pk),
+    )
+
+
+def append_erasure_cut_texts(cur: psycopg.Cursor, erasure_pk: int, new_cut_ids: list[str]) -> None:
+    if not new_cut_ids:
+        return
+    row = cur.execute("SELECT cut_texts FROM erasures WHERE id = %s FOR UPDATE", (erasure_pk,)).fetchone()
+    merged = sorted(set((row[0] if row else None) or []) | set(new_cut_ids))
+    cur.execute(
+        "UPDATE erasures SET cut_texts = %s::JSONB WHERE id = %s",
+        (json.dumps(merged), erasure_pk),
     )
 
 
@@ -170,14 +218,19 @@ def remove_text_for_follower_erasure(
 
     prev_cur = cur.execute(
         """
-        SELECT status, kind_id, content_length, content_bytes, tags, licenses, notice_id
+        SELECT status, kind_id, content_length, content_bytes, tags, licenses, notice_id, decision_ids
         FROM texts_current
         WHERE owner_id = %s AND text_num = %s
+        FOR UPDATE
         """,
         (rem_oid, rem_num),
     ).fetchone()
-    if prev_cur is not None and prev_cur[6] is not None:
-        cand_notices.add(int(prev_cur[6]))
+    if prev_cur is not None:
+        if prev_cur[6] is not None:
+            cand_notices.add(int(prev_cur[6]))
+        erasures_repo.remove_from_decision_targets(
+            cur, [int(d) for d in (prev_cur[7] or [])], rem_oid, rem_num
+        )
     for (nid,) in cur.execute(
         "SELECT DISTINCT notice_id FROM texts_history WHERE owner_id = %s AND text_num = %s AND notice_id IS NOT NULL",
         (rem_oid, rem_num),
@@ -190,7 +243,11 @@ def remove_text_for_follower_erasure(
     ).fetchall()
 
     locs = cur.execute(
-        "SELECT storage, segment_id, staging_id FROM content_locations WHERE owner_id = %s AND text_num = %s",
+        """
+        DELETE FROM content_locations
+        WHERE owner_id = %s AND text_num = %s
+        RETURNING storage, segment_id, staging_id
+        """,
         (rem_oid, rem_num),
     ).fetchall()
     loc_st: list[int] = []
@@ -200,7 +257,6 @@ def remove_text_for_follower_erasure(
         elif stg == "staging" and st_id is not None:
             loc_st.append(int(st_id))
     if locs:
-        cur.execute("DELETE FROM content_locations WHERE owner_id = %s AND text_num = %s", (rem_oid, rem_num))
         repack_tbls.add("content_locations")
     if loc_st:
         cur.execute("DELETE FROM content_staging WHERE id = ANY(%s)", (loc_st,))
@@ -222,7 +278,7 @@ def remove_text_for_follower_erasure(
     )
     if deleted and prev_cur is not None:
         repack_tbls.add("texts_current")
-        c_status, c_kind, c_len, c_bytes, c_tags, c_lics, _c_notice = prev_cur
+        c_status, c_kind, c_len, c_bytes, c_tags, c_lics, _c_notice, _c_decs = prev_cur
         cl, cb = int(c_len), int(c_bytes)
         deltas.append(CountDelta("texts", "", -1, -cl, -cb))
         deltas.append(CountDelta("status", status_to_str(int(c_status)), -1, -cl, -cb))
@@ -245,7 +301,10 @@ def set_erasure_state(cur: psycopg.Cursor, erasure_pk: int, state: str, *, compl
             (state, erasure_pk),
         )
     else:
-        cur.execute("UPDATE erasures SET physical_state = %s WHERE id = %s", (state, erasure_pk))
+        cur.execute(
+            "UPDATE erasures SET physical_state = %s, physical_completed_at = NULL WHERE id = %s",
+            (state, erasure_pk),
+        )
 
 
 def upsert_decision_and_targets(
@@ -324,8 +383,11 @@ def upsert_content_version_and_find_stale(
     parts_json: list[dict],
     char_length: int,
     byte_length: int,
-) -> tuple[bool, list[int]]:
-    """Upsert content_version, remove stale staging/locations, return (invalidated, stale_segments)."""
+) -> tuple[bool, list[int], bool]:
+    """Upsert content_version, remove stale staging/locations.
+
+    Returns (invalidated, stale_segments, deleted_staging).
+    """
     cur.execute(
         """
         INSERT INTO content_versions (
@@ -343,32 +405,32 @@ def upsert_content_version_and_find_stale(
         "SELECT parts FROM content_versions WHERE owner_id = %s AND text_num = %s",
         (c_oid, c_num),
     ).fetchall()
-    keep_hashes = {bytes.fromhex(p["hash"]) for (pj,) in all_v_parts for p in pj}
-    stale_locs = cur.execute(
-        """
-        SELECT sha256, storage, staging_id, segment_id
-        FROM content_locations
-        WHERE owner_id = %s AND text_num = %s
-        """,
-        (c_oid, c_num),
-    ).fetchall()
-    stale_sha = [bytes(s) for s, _st, _sid, _seg in stale_locs if bytes(s) not in keep_hashes]
-    stale_staging = [
-        int(sid) for s, st, sid, _seg in stale_locs if bytes(s) not in keep_hashes and st == "staging" and sid is not None
-    ]
-    stale_segments = sorted(
-        {int(seg) for s, st, _sid, seg in stale_locs if bytes(s) not in keep_hashes and st == "segment" and seg is not None}
-    )
-    invalidated = False
-    if stale_sha:
-        cur.execute(
-            "DELETE FROM content_locations WHERE owner_id = %s AND text_num = %s AND sha256 = ANY(%s)",
-            (c_oid, c_num, stale_sha),
-        )
-        invalidated = True
+    keep_hashes = sorted({bytes.fromhex(p["hash"]) for (pj,) in all_v_parts for p in pj})
+    if keep_hashes:
+        deleted_locs = cur.execute(
+            """
+            DELETE FROM content_locations
+            WHERE owner_id = %s AND text_num = %s
+              AND NOT (sha256 = ANY(%s))
+            RETURNING storage, staging_id, segment_id
+            """,
+            (c_oid, c_num, keep_hashes),
+        ).fetchall()
+    else:
+        deleted_locs = cur.execute(
+            """
+            DELETE FROM content_locations
+            WHERE owner_id = %s AND text_num = %s
+            RETURNING storage, staging_id, segment_id
+            """,
+            (c_oid, c_num),
+        ).fetchall()
+    stale_staging = [int(sid) for st, sid, _seg in deleted_locs if st == "staging" and sid is not None]
+    stale_segments = sorted({int(seg) for st, _sid, seg in deleted_locs if st == "segment" and seg is not None})
+    invalidated = bool(deleted_locs)
     if stale_staging:
         cur.execute("DELETE FROM content_staging WHERE id = ANY(%s)", (stale_staging,))
-    return invalidated, stale_segments
+    return invalidated, stale_segments, bool(stale_staging)
 
 
 def insert_post_cut_erasure_tasks(
@@ -376,13 +438,14 @@ def insert_post_cut_erasure_tasks(
     local_owner_id: int,
     pull_change_id: int,
 ) -> int:
-    """Allocate erasure_num and admitted_seq for follower post-cut physical cleanup."""
+    """Allocate erasure_num and transactional admitted_seq for follower post-cut physical cleanup."""
     cut_erasure_num = next_id(cur, "erasures")
+    admitted_seq = next_id(cur, "erasures_admitted")
     cut_er_row = cur.execute(
         "INSERT INTO erasures (owner_id, erasure_num, change_id, status, physical_state, admitted_seq, reason, needles, decided_at) "
-        "VALUES (%s, %s, %s, 1, 'pending', nextval('erasures_admitted_seq'), 'follower post-cut segment cleanup', '[]'::JSONB, now()) "
+        "VALUES (%s, %s, %s, 1, 'pending', %s, 'follower post-cut segment cleanup', '[]'::JSONB, now()) "
         "RETURNING id",
-        (local_owner_id, cut_erasure_num, pull_change_id),
+        (local_owner_id, cut_erasure_num, pull_change_id, admitted_seq),
     ).fetchone()
     return int(cut_er_row[0])
 
@@ -409,17 +472,32 @@ def upsert_text_state(
     deltas: list[CountDelta] = []
     prev_row = cur.execute(
         """
-        SELECT status, kind_id, content_length, content_bytes, tags, licenses
+        SELECT
+            owner_id, text_num, revision, change_id, status, kind_id,
+            content_version, content_length, content_bytes, licenses,
+            notice_id, title, authors, address, tags, decision_ids
         FROM texts_current
         WHERE owner_id = %s AND text_num = %s
+        FOR UPDATE
         """,
         (t_oid, t_num),
     ).fetchone()
+    old_tag_set: set[int] = set()
     if prev_row is not None:
+        if int(prev_row[2]) != int(t["revision"]):
+            catalog_repo.archive_rows(cur, [prev_row])
         k_names = {v: k for k, v in kind_id_by_name.items()}
         l_codes = {v: k for k, v in lic_id_by_code.items()}
         t_names = {int(i): n for i, n in cur.execute("SELECT id, name FROM tags").fetchall()}
-        old_status, old_kind_id, old_len, old_bytes, old_tags, old_lics = prev_row
+        old_status, old_kind_id, old_len, old_bytes, old_lics, old_tags = (
+            prev_row[4],
+            prev_row[5],
+            prev_row[7],
+            prev_row[8],
+            prev_row[9],
+            prev_row[14],
+        )
+        old_tag_set = {int(tid) for tid in old_tags}
         ol, ob = int(old_len), int(old_bytes)
         deltas.append(CountDelta("texts", "", -1, -ol, -ob))
         deltas.append(CountDelta("status", status_to_str(int(old_status)), -1, -ol, -ob))
@@ -490,14 +568,35 @@ def upsert_text_state(
             """,
             (t_oid, t_num, t["title"]),
         )
-    cur.execute("DELETE FROM taggings_open WHERE owner_id = %s AND text_num = %s", (t_oid, t_num))
-    if tag_ids:
+    new_tag_set = set(tag_ids)
+    removed_tags = sorted(old_tag_set - new_tag_set)
+    added_tags = sorted(new_tag_set - old_tag_set)
+    if removed_tags:
+        ensure_history_partition(cur, pull_change_id)
+        closed = cur.execute(
+            """
+            DELETE FROM taggings_open
+            WHERE owner_id = %s AND text_num = %s AND tag_id = ANY(%s)
+            RETURNING tag_id, joined_change
+            """,
+            (t_oid, t_num, removed_tags),
+        ).fetchall()
+        if closed:
+            cur.executemany(
+                """
+                INSERT INTO taggings_history (owner_id, text_num, tag_id, joined_change, left_change, change_id)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                """,
+                [(t_oid, t_num, int(tid), int(jc), pull_change_id, pull_change_id) for tid, jc in closed],
+            )
+    if added_tags:
         cur.executemany(
             """
             INSERT INTO taggings_open (owner_id, text_num, tag_id, joined_change)
             VALUES (%s, %s, %s, %s)
+            ON CONFLICT DO NOTHING
             """,
-            [(t_oid, t_num, tid, pull_change_id) for tid in tag_ids],
+            [(t_oid, t_num, tid, pull_change_id) for tid in added_tags],
         )
 
     old_scores = {

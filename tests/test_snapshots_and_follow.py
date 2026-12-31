@@ -595,3 +595,660 @@ def test_follow_sync_chunks_over_4096_parts(pg_pool: DatabasePool, segment_store
         pull_from_upstream(conn, segment_store, ZstdDictStore(segment_store), _ChunkCheckingTransport())
 
     assert chunk_sizes == [4096, 104]
+
+
+def test_follower_erasure_cleans_decision_targets_and_indexes_quotes(pg_pool: DatabasePool, segment_store):
+    """Regression for L2 #1, L3 #4 & L3 #5: follower removes erased IDs from decision_targets and indexes quotes."""
+    from depot.repositories.follow_sync import remove_text_for_follower_erasure
+    from depot.repositories.lookups import ensure_owner
+    from depot.services.follow_sync import pull_from_upstream
+
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="flq", maintainer="M", takedown_contact="c@example.test")
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        acct_id = AccountService(b"q" * 32).resolve_or_create_account(
+            conn, VerifiedIdentity(provider="oidc", subject="flq-u", contact="q@example.test")
+        )
+        dict_store = ZstdDictStore(segment_store)
+        t1 = add_texts(conn, segment_store, dict_store, acct_id, [NewTextInput(text="Hello quoted world", licenses=("CC0-1.0",))])[0]
+        decide_texts(conn, acct_id, "admitted", [t1], reason="ok")
+        oid = ensure_owner(conn, "flq")
+        t1_num = ids.number(t1)
+        dec_ids = conn.execute("SELECT decision_ids FROM texts_current WHERE owner_id = %s AND text_num = %s", (oid, t1_num)).fetchone()[0]
+        assert dec_ids
+
+        with conn.transaction(), conn.cursor() as cur:
+            remove_text_for_follower_erasure(cur, oid, t1_num)
+        for did in dec_ids:
+            row = conn.execute("SELECT bitmap FROM decision_targets WHERE decision_id = %s AND owner_id = %s", (did, oid)).fetchone()
+            if row is not None:
+                assert t1_num not in FrozenBitMap.deserialize(bytes(row[0]))
+
+        # Pulling a conversation must index its quote targets into quotes.
+        conv_raw = json.dumps(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [{"type": "excerpt", "source": "up-5", "selector": {"type": "TextQuoteSelector", "exact": "x"}}],
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        import hashlib, base64
+
+        conv_sha = hashlib.sha256(conv_raw).hexdigest()
+
+        class _ConvTransport:
+            def __init__(self):
+                self._done = False
+
+            def head(self):
+                return {"name": "up", "commit_seq": 1}
+
+            def changes(self, *, since_seq: int, limit: int):
+                if self._done:
+                    return {"events": [], "next_seq": since_seq, "has_more": False}
+                self._done = True
+                return {
+                    "events": [{"commit_seq": 1}],
+                    "next_seq": 1,
+                    "has_more": False,
+                    "licenses": [{"code": "CC0-1.0", "name": "CC0", "text": "CC0"}],
+                    "kinds": [],
+                    "accounts": [],
+                    "notices": [],
+                    "erasures": [],
+                    "decisions": [],
+                    "content_versions": [
+                        {
+                            "id": "up-10",
+                            "owner": "up",
+                            "text_num": 10,
+                            "version": 1,
+                            "kind": "conversation",
+                            "parts": [{"hash": conv_sha, "length": len(conv_raw)}],
+                            "char_length": len(conv_raw),
+                            "byte_length": len(conv_raw),
+                        }
+                    ],
+                    "texts": [],
+                    "snapshots": [],
+                }
+
+            def parts(self, keys):
+                return [{"id": tid, "hash": h, "data_b64": base64.b64encode(conv_raw).decode("ascii")} for tid, h in keys]
+
+        pull_from_upstream(conn, segment_store, dict_store, _ConvTransport())
+        q_rows = conn.execute("SELECT target_num FROM quotes").fetchall()
+        assert [int(r[0]) for r in q_rows] == [5]
+
+
+def test_freeze_retries_on_concurrent_erasure_and_listing_prunes_shards(pg_pool: DatabasePool, segment_store):
+    """Regression for L2 #2 & L2 #4: freeze never publishes stale 'ready' state; listing skips earlier shards."""
+    from depot.services.public_read import get_snapshot_listing_page
+
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="frzr", maintainer="M", takedown_contact="c@example.test")
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        acct_id = AccountService(b"f" * 32).resolve_or_create_account(
+            conn, VerifiedIdentity(provider="oidc", subject="frzr-u", contact="f@example.test")
+        )
+        dict_store = ZstdDictStore(segment_store)
+        reader = ContentReader(segment_store, dict_store)
+        created = add_texts(
+            conn, segment_store, dict_store, acct_id,
+            [NewTextInput(text=f"Sample doc {i}", licenses=("CC0-1.0",)) for i in range(6)],
+        )
+        decide_texts(conn, acct_id, "admitted", created, reason="ok")
+        snap = create_snapshot(conn, note="multi-shard")
+
+        # Inject an admitted erasure during the first freeze attempt.
+        injected = {"done": False}
+        orig_put = segment_store.put
+
+        def racing_put(key, data):
+            if not injected["done"] and key.startswith(f"archives/{snap['id']}/shard-"):
+                injected["done"] = True
+                with pg_pool.connection() as c2:
+                    eid = ask_erasure(c2, reader, [v1_erasure.Needle(text=created[0], start=None, end=None, field=None, version=1)])
+                    decide_erasure(c2, segment_store, dict_store, reader, acct_id, eid, "admitted", snapshot_finder=find_affected_frozen_snapshots)
+            return orig_put(key, data)
+
+        segment_store.put = racing_put
+        try:
+            manifest = freeze_snapshot(conn, segment_store, snap["id"], max_rows_per_shard=2)
+        finally:
+            segment_store.put = orig_put
+
+        assert injected["done"]
+        assert manifest["row_count"] == 5
+        assert manifest["has_long_plain"] is False
+        assert len(manifest["shards"]) >= 2
+
+        # Counting wrapper verifies listing with cursor after shard 0 skips shard 0.
+        read_keys: list[str] = []
+        orig_read_range = segment_store.read_range
+
+        def counting_read(key, offset, length):
+            if key.endswith(".parquet"):
+                read_keys.append(key)
+            return orig_read_range(key, offset, length)
+
+        segment_store.read_range = counting_read
+        try:
+            first_page = get_snapshot_listing_page(conn, segment_store, snap["id"], limit=3)
+            assert first_page["after"] is not None
+            read_keys.clear()
+            second_page = get_snapshot_listing_page(conn, segment_store, snap["id"], after=first_page["after"], limit=2)
+            assert second_page["entries"]
+            assert manifest["shards"][0]["object_key"] not in read_keys
+        finally:
+            segment_store.read_range = orig_read_range
+
+
+def test_follower_mixed_removal_partial_cut_and_local_quote_cut(pg_admin_dsn, pg_pool, tmp_path):
+    """Regression for L1 #3, L1 #4, L1 #9 & L2 #1: mixed removal+cut succeeds, cuts local quotes, lists cut_texts."""
+    from depot.repositories.changes import advance_commit_seq
+    from depot.services.public_read import list_public_erasures
+
+    follower_db = f"follower_mix_{uuid.uuid4().hex[:10]}"
+    with psycopg.connect(pg_admin_dsn, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{follower_db}"')
+    base, _ = pg_admin_dsn.rsplit("/", 1)
+    follower_pool = DatabasePool(f"{base}/{follower_db}", min_size=1, max_size=4)
+    try:
+        with follower_pool.connection() as fconn:
+            apply_migrations(fconn)
+
+        up_store = LocalSegmentStore(tmp_path / "up_mix")
+        fl_store = LocalSegmentStore(tmp_path / "fl_mix")
+
+        with pg_pool.connection() as uconn:
+            up_acct, up_dict, up_reader = _setup(uconn, up_store, name="upmix")
+            t_rem, t_cut = add_texts(
+                uconn,
+                up_store,
+                up_dict,
+                up_acct,
+                [
+                    NewTextInput(text="WHOLE_GONE_SECRET_11", licenses=("CC0-1.0",)),
+                    NewTextInput(text="KeepBefore PART_SECRET_22 KeepAfter", licenses=("CC0-1.0",)),
+                ],
+            )
+            decide_texts(uconn, up_acct, "admitted", [t_rem, t_cut], reason="ok")
+            advance_commit_seq(uconn)
+
+            class _InProcTransport:
+                def head(self):
+                    return feed_head(uconn)
+
+                def changes(self, *, since_seq: int, limit: int):
+                    return feed_changes(uconn, since_seq=since_seq, limit=limit)
+
+                def parts(self, keys):
+                    return feed_parts(uconn, up_reader, keys)
+
+            transport = _InProcTransport()
+            with follower_pool.connection() as fconn:
+                fl_acct, fl_dict, fl_reader = _setup(fconn, fl_store, name="flmix")
+                pull_from_upstream(fconn, fl_store, fl_dict, transport)
+
+                # Add a follower-local conversation quoting BOTH upstream texts!
+                local_conv_json = json.dumps(
+                    {
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": "Summary PART_SECRET_22 done."},
+                                    {
+                                        "type": "excerpt",
+                                        "source": t_rem,
+                                        "selector": {"type": "TextQuoteSelector", "exact": "WHOLE_GONE_SECRET_11"},
+                                    },
+                                    {
+                                        "type": "excerpt",
+                                        "source": t_cut,
+                                        "selector": {
+                                            "type": "TextQuoteSelector",
+                                            "prefix": "KeepBefore ",
+                                            "exact": "PART_SECRET_22",
+                                            "suffix": " KeepAfter",
+                                        },
+                                    },
+                                ],
+                            }
+                        ]
+                    }
+                )
+                fl_conv_id = add_texts(
+                    fconn, fl_store, fl_dict, fl_acct,
+                    [NewTextInput(text=local_conv_json, kind="conversation", licenses=("CC0-1.0",))],
+                )[0]
+
+                # Upstream executes ONE erasure doing BOTH whole-text removal AND partial cut.
+                p_start = len("KeepBefore ")
+                p_end = p_start + len("PART_SECRET_22")
+                e_id = ask_erasure(
+                    uconn,
+                    up_reader,
+                    [
+                        v1_erasure.Needle(text=t_rem, start=None, end=None, field=None, version=1),
+                        v1_erasure.Needle(text=t_cut, start=p_start, end=p_end, field=None, version=1),
+                    ],
+                )
+                decide_erasure(uconn, up_store, up_dict, up_reader, up_acct, e_id, "admitted")
+                advance_commit_seq(uconn)
+
+                # Pull must succeed without JobBusy and must cut the follower-local conversation!
+                res = pull_from_upstream(fconn, fl_store, fl_dict, transport)
+                assert res["texts_removed"] == 1
+                conv_after = show_text(fconn, fl_reader, fl_conv_id)["content"]
+                assert "WHOLE_GONE_SECRET_11" not in conv_after
+                assert "PART_SECRET_22" not in conv_after
+
+                # Follower /v1/erasures must expose the cut follower-local conversation ID!
+                pub_er = list_public_erasures(fconn, since=0)
+                all_announced = {tid for item in pub_er["erasures"] for tid in item["texts"]}
+                assert t_rem in all_announced
+                assert t_cut in all_announced
+                assert fl_conv_id in all_announced
+
+                # Even staged partial cuts must enqueue pg_repack_tasks.
+                rep_tables = {r[0] for r in fconn.execute("SELECT table_name FROM pg_repack_tasks").fetchall()}
+                assert {"content_versions", "content_locations", "texts_current"}.issubset(rep_tables)
+    finally:
+        follower_pool.close()
+        with psycopg.connect(pg_admin_dsn, autocommit=True) as admin:
+            admin.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+                (follower_db,),
+            )
+            admin.execute(f'DROP DATABASE IF EXISTS "{follower_db}"')
+
+
+def test_frozen_snapshot_obsolete_objects_revision_preserve_and_fallback(pg_pool: DatabasePool, segment_store):
+    """Regression for L1 #5, L1 #8, L2 #4, L3 #1 & L3 #3."""
+    from depot.services.public_read import find_credits, get_snapshot_texts, load_content_bytes
+
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="hard", maintainer="M", takedown_contact="c@example.test")
+        add_license(conn, "CC0-1.0", "CC0", "CC0 text")
+        acct_id = AccountService(b"h" * 32).resolve_or_create_account(
+            conn, VerifiedIdentity(provider="oidc", subject="hard-u", contact="h@example.test")
+        )
+        dict_store = ZstdDictStore(segment_store)
+        reader = ContentReader(segment_store, dict_store)
+        t1, t2 = add_texts(
+            conn,
+            segment_store,
+            dict_store,
+            acct_id,
+            [
+                NewTextInput(text="Alpha KEEP CUT_REV2 Omega", licenses=("CC0-1.0",), title="T1 v1"),
+                NewTextInput(text="Beta removable", licenses=("CC0-1.0",), title="T2", notice="ORPHAN_SNAP_NOTICE"),
+            ],
+        )
+        # Bump t1 to revision 2 before snapshot.
+        edit_credits(conn, acct_id, t1, CreditsPatch(title="T1 v2"))
+        decide_texts(conn, acct_id, "admitted", [t1, t2], reason="ok")
+        rev_at_snap = show_text(conn, reader, t1)["revision"]
+        snap = create_snapshot(conn, note="hard freeze")
+
+        # L3 #1: failed first freeze must not leave snapshot stranded in 'building'.
+        orig_put = segment_store.put
+
+        def _boom_put(key, data):
+            raise RuntimeError("simulated store put failure")
+
+        segment_store.put = _boom_put
+        try:
+            with pytest.raises(RuntimeError, match="simulated store put failure"):
+                freeze_snapshot(conn, segment_store, snap["id"])
+        finally:
+            segment_store.put = orig_put
+        assert conn.execute("SELECT count(*) FROM frozen_snapshots").fetchone()[0] == 0
+
+        manifest = freeze_snapshot(conn, segment_store, snap["id"], max_rows_per_shard=1)
+        old_manifest_key = manifest["manifest_key"]
+
+        # L1 #8: partial cut on t1 keeps texts_current.revision unchanged so frozen snapshot lookups succeed!
+        p_start = len("Alpha KEEP ")
+        p_end = p_start + len("CUT_REV2")
+        e_cut = ask_erasure(conn, reader, [v1_erasure.Needle(text=t1, start=p_start, end=p_end, field=None, version=1)])
+        e_cut_row = decide_erasure(
+            conn, segment_store, dict_store, reader, acct_id, e_cut, "admitted",
+            snapshot_finder=find_affected_frozen_snapshots,
+        )
+        assert show_text(conn, reader, t1)["revision"] == rev_at_snap
+
+        # L1 #5: simulate store.delete failure on old snapshot objects -> obsolete_objects blocks 'completed'.
+        orig_del = segment_store.delete
+
+        def _boom_del(key):
+            raise RuntimeError(f"simulated delete failure for {key}")
+
+        segment_store.delete = _boom_del
+        try:
+            with pytest.raises(RuntimeError, match="simulated delete failure"):
+                run_physical_erasure_pass(
+                    conn, segment_store, erasure_id=e_cut_row["pk"], snapshot_rewriter=rewrite_frozen_snapshot_for_erasure
+                )
+        finally:
+            segment_store.delete = orig_del
+
+        obs_cnt = conn.execute(
+            "SELECT count(*) FROM obsolete_objects WHERE erasure_id = %s", (e_cut_row["pk"],)
+        ).fetchone()[0]
+        assert obs_cnt >= 1
+        assert segment_store.exists(old_manifest_key)
+        assert get_erasure(conn, e_cut)["physical_state"] != "completed"
+
+        # Retry succeeds, sweeps obsolete_objects, deletes old manifest, and marks completed.
+        rep = run_physical_erasure_pass(
+            conn, segment_store, erasure_id=e_cut_row["pk"], snapshot_rewriter=rewrite_frozen_snapshot_for_erasure
+        )
+        assert rep.erasures_completed == 1
+        assert not segment_store.exists(old_manifest_key)
+        assert conn.execute("SELECT count(*) FROM obsolete_objects").fetchone()[0] == 0
+
+        # L2 #4: mutate t1 to a new revision, drop p0 history partitions, verify Parquet fallback serves frozen rev!
+        edit_credits(conn, acct_id, t1, CreditsPatch(title="T1 post-freeze"))
+        dropped = drop_old_history_partitions(conn, keep_recent_snapshots=0, min_keep_change_id=10_000_000)
+        assert "texts_history_p0" in dropped
+        assert get_snapshot_texts(conn, snap["id"], [t1], store=segment_store)[t1]["revision"] == rev_at_snap
+        _k, _cl, raw = load_content_bytes(conn, reader, t1, rev_at_snap)
+        assert b"CUT_REV2" not in raw and b"Alpha KEEP" in raw
+        credits = find_credits(conn, [(t1, rev_at_snap)], store=segment_store)
+        assert credits[0]["title"] == "T1 v2"
+
+        # Erase t2 completely -> frozen fallback must NOT resurrect it!
+        e_del = ask_erasure(conn, reader, [v1_erasure.Needle(text=t2, start=None, end=None, field=None, version=1)])
+        e_del_row = decide_erasure(
+            conn, segment_store, dict_store, reader, acct_id, e_del, "admitted",
+            snapshot_finder=find_affected_frozen_snapshots,
+        )
+        run_physical_erasure_pass(
+            conn, segment_store, erasure_id=e_del_row["pk"], snapshot_rewriter=rewrite_frozen_snapshot_for_erasure
+        )
+        assert t2 not in get_snapshot_texts(conn, snap["id"], [t2], store=segment_store)
+        with pytest.raises(NotFound):
+            find_credits(conn, [(t2, 1)], store=segment_store)
+
+
+def test_follower_missing_pre_erasure_clears_excerpt_merges_cut_texts_and_attributes(pg_admin_dsn, pg_pool, tmp_path):
+    """Regression for L2 #5, L2 #7 & L3 #9 from Final Review v2."""
+    from depot.repositories import follow_sync as fs_repo
+    from depot.repositories.changes import advance_commit_seq
+
+    follower_db = f"follower_attr_{uuid.uuid4().hex[:10]}"
+    with psycopg.connect(pg_admin_dsn, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{follower_db}"')
+    base, _ = pg_admin_dsn.rsplit("/", 1)
+    follower_pool = DatabasePool(f"{base}/{follower_db}", min_size=1, max_size=4)
+    try:
+        with follower_pool.connection() as fconn:
+            apply_migrations(fconn)
+
+        up_store = LocalSegmentStore(tmp_path / "up_attr")
+        fl_store = LocalSegmentStore(tmp_path / "fl_attr")
+
+        with pg_pool.connection() as uconn:
+            up_acct, up_dict, up_reader = _setup(uconn, up_store, name="upattr")
+            t_a, t_b, t_miss = add_texts(
+                uconn,
+                up_store,
+                up_dict,
+                up_acct,
+                [
+                    NewTextInput(text="Alpha ERASE_A end", licenses=("CC0-1.0",)),
+                    NewTextInput(text="Beta ERASE_B end", licenses=("CC0-1.0",)),
+                    NewTextInput(text="START_MID_ERASE_END", licenses=("CC0-1.0",)),
+                ],
+            )
+            decide_texts(uconn, up_acct, "admitted", [t_a, t_b, t_miss], reason="ok")
+            advance_commit_seq(uconn)
+
+            class _InProcTransport:
+                def head(self):
+                    return feed_head(uconn)
+
+                def changes(self, *, since_seq: int, limit: int):
+                    return feed_changes(uconn, since_seq=since_seq, limit=limit)
+
+                def parts(self, keys):
+                    return feed_parts(uconn, up_reader, keys)
+
+            transport = _InProcTransport()
+            with follower_pool.connection() as fconn:
+                fl_acct, fl_dict, fl_reader = _setup(fconn, fl_store, name="flattr")
+                pull_from_upstream(fconn, fl_store, fl_dict, transport)
+
+                def _conv_doc(src: str, exact: str, prefix: str = "", suffix: str = "") -> str:
+                    sel = {"type": "TextQuoteSelector", "exact": exact}
+                    if prefix:
+                        sel["prefix"] = prefix
+                    if suffix:
+                        sel["suffix"] = suffix
+                    return json.dumps(
+                        {
+                            "messages": [
+                                {
+                                    "role": "user",
+                                    "content": [
+                                        {"type": "text", "text": f"Note {exact}."},
+                                        {"type": "excerpt", "source": src, "selector": sel},
+                                    ],
+                                }
+                            ]
+                        }
+                    )
+
+                c_a = add_texts(
+                    fconn, fl_store, fl_dict, fl_acct,
+                    [NewTextInput(text=_conv_doc(t_a, "ERASE_A"), kind="conversation", licenses=("CC0-1.0",))],
+                )[0]
+                c_b = add_texts(
+                    fconn, fl_store, fl_dict, fl_acct,
+                    [NewTextInput(text=_conv_doc(t_b, "ERASE_B"), kind="conversation", licenses=("CC0-1.0",))],
+                )[0]
+                c_miss = add_texts(
+                    fconn, fl_store, fl_dict, fl_acct,
+                    [NewTextInput(text=_conv_doc(t_miss, "MID_ERA", prefix="START_", suffix="SE_END"), kind="conversation", licenses=("CC0-1.0",))],
+                )[0]
+
+                # L2 #5: delete t_miss's local staging row so pre-erasure text is missing locally when pull runs.
+                up_oid_local = owner_id_by_name(fconn, "upattr")
+                with fconn.transaction():
+                    fconn.execute(
+                        "DELETE FROM content_locations WHERE owner_id = %s AND text_num = %s",
+                        (up_oid_local, ids.number(t_miss)),
+                    )
+
+                # Upstream performs 3 separate erasures in the same batch.
+                ea = ask_erasure(uconn, up_reader, [v1_erasure.Needle(text=t_a, start=6, end=13, field=None, version=1)])
+                eb = ask_erasure(uconn, up_reader, [v1_erasure.Needle(text=t_b, start=5, end=12, field=None, version=1)])
+                em = ask_erasure(uconn, up_reader, [v1_erasure.Needle(text=t_miss, start=6, end=15, field=None, version=1)])
+                decide_erasure(uconn, up_store, up_dict, up_reader, up_acct, ea, "admitted")
+                decide_erasure(uconn, up_store, up_dict, up_reader, up_acct, eb, "admitted")
+                decide_erasure(uconn, up_store, up_dict, up_reader, up_acct, em, "admitted")
+                advance_commit_seq(uconn)
+
+                pull_from_upstream(fconn, fl_store, fl_dict, transport)
+
+                # L2 #5: overlapping excerpt quoting unaligned missing source must be cleared conservatively!
+                miss_parsed = json.loads(show_text(fconn, fl_reader, c_miss)["content"])
+                sel_after = miss_parsed["messages"][0]["content"][1]["selector"]
+                assert sel_after["exact"] == ""
+                assert "MID_ERA" not in json.dumps(sel_after)
+
+                # L3 #9: c_a attributed to ea, c_b attributed to eb (NOT all lumped into em!).
+                ea_cuts = set(get_erasure(fconn, ea)["cut_texts"])
+                eb_cuts = set(get_erasure(fconn, eb)["cut_texts"])
+                assert c_a in ea_cuts and c_b not in ea_cuts
+                assert c_b in eb_cuts and c_a not in eb_cuts
+
+                # L2 #7: re-upserting upstream erasure with cut_texts=[] must preserve follower-local cut_texts!
+                row_ea = fconn.execute(
+                    "SELECT change_id, status, reason, needles, erased, removed_texts, asked_at, decided_at FROM erasures WHERE owner_id = %s AND erasure_num = %s",
+                    (up_oid_local, ids.number(ea)),
+                ).fetchone()
+                with fconn.transaction(), fconn.cursor() as cur:
+                    fs_repo.upsert_follower_erasure(
+                        cur,
+                        {
+                            "owner": "upattr",
+                            "erasure_num": ids.number(ea),
+                            "status": int(row_ea[1]),
+                            "reason": row_ea[2],
+                            "needles": row_ea[3],
+                            "erased": row_ea[4],
+                            "removed_texts": row_ea[5],
+                            "cut_texts": [],
+                            "asked_at": row_ea[6],
+                            "decided_at": row_ea[7],
+                        },
+                        int(row_ea[0]),
+                    )
+                assert c_a in set(get_erasure(fconn, ea)["cut_texts"])
+
+                # L2 #3: conversation quoting up-2 cleanly while carrying SECRET_A from up-1 attributes ONLY to eA!
+                t_u1, t_u2 = add_texts(
+                    uconn, up_store, up_dict, up_acct,
+                    [
+                        NewTextInput(text="alpha SECRET_A1 end", licenses=("CC0-1.0",)),
+                        NewTextInput(text="beta SECRET_B1 end", licenses=("CC0-1.0",)),
+                    ],
+                )
+                decide_texts(uconn, up_acct, "admitted", [t_u1, t_u2], reason="ok")
+                advance_commit_seq(uconn)
+                pull_from_upstream(fconn, fl_store, fl_dict, transport)
+
+                c_cross = add_texts(
+                    fconn, fl_store, fl_dict, fl_acct,
+                    [
+                        NewTextInput(
+                            text=json.dumps(
+                                {
+                                    "messages": [
+                                        {
+                                            "role": "user",
+                                            "content": [
+                                                {"type": "text", "text": "Carrying SECRET_A1 in prose."},
+                                                {
+                                                    "type": "excerpt",
+                                                    "source": t_u2,
+                                                    "selector": {"type": "TextQuoteSelector", "exact": "beta"},
+                                                },
+                                            ],
+                                        }
+                                    ]
+                                }
+                            ),
+                            kind="conversation",
+                            licenses=("CC0-1.0",),
+                        )
+                    ],
+                )[0]
+                ea1 = ask_erasure(uconn, up_reader, [v1_erasure.Needle(text=t_u1, start=6, end=15, field=None, version=1)])
+                eb1 = ask_erasure(uconn, up_reader, [v1_erasure.Needle(text=t_u2, start=5, end=14, field=None, version=1)])
+                decide_erasure(uconn, up_store, up_dict, up_reader, up_acct, ea1, "admitted")
+                decide_erasure(uconn, up_store, up_dict, up_reader, up_acct, eb1, "admitted")
+                advance_commit_seq(uconn)
+                pull_from_upstream(fconn, fl_store, fl_dict, transport)
+
+                assert "SECRET_A1" not in show_text(fconn, fl_reader, c_cross)["content"]
+                assert c_cross in set(get_erasure(fconn, ea1)["cut_texts"])
+                assert c_cross not in set(get_erasure(fconn, eb1)["cut_texts"])
+
+                # L1 #1 (Review v4): multi-erasure batch compacted into segment MUST keep ALL matched erasures
+                # in physical_state='pending' until the segment rewrite completes!
+                t_s1, t_s2 = add_texts(
+                    uconn, up_store, up_dict, up_acct,
+                    [
+                        NewTextInput(text="one SEGPEND_A end", licenses=("CC0-1.0",)),
+                        NewTextInput(text="two SEGPEND_B end", licenses=("CC0-1.0",)),
+                    ],
+                )
+                decide_texts(uconn, up_acct, "admitted", [t_s1, t_s2], reason="ok")
+                advance_commit_seq(uconn)
+                pull_from_upstream(fconn, fl_store, fl_dict, transport)
+                c_seg = add_texts(
+                    fconn, fl_store, fl_dict, fl_acct,
+                    [
+                        NewTextInput(
+                            text=json.dumps(
+                                {
+                                    "messages": [
+                                        {
+                                            "role": "user",
+                                            "content": [
+                                                {"type": "text", "text": "Prose SEGPEND_A inside."},
+                                                {
+                                                    "type": "excerpt",
+                                                    "source": t_s2,
+                                                    "selector": {"type": "TextQuoteSelector", "exact": "two"},
+                                                },
+                                            ],
+                                        }
+                                    ]
+                                }
+                            ),
+                            kind="conversation",
+                            licenses=("CC0-1.0",),
+                        )
+                    ],
+                )[0]
+                compact_staging(fconn, fl_store)
+                es1 = ask_erasure(uconn, up_reader, [v1_erasure.Needle(text=t_s1, start=4, end=13, field=None, version=1)])
+                es2 = ask_erasure(uconn, up_reader, [v1_erasure.Needle(text=t_s2, start=4, end=13, field=None, version=1)])
+                decide_erasure(uconn, up_store, up_dict, up_reader, up_acct, es1, "admitted")
+                decide_erasure(uconn, up_store, up_dict, up_reader, up_acct, es2, "admitted")
+                advance_commit_seq(uconn)
+                pull_from_upstream(fconn, fl_store, fl_dict, transport)
+
+                assert get_erasure(fconn, es1)["physical_state"] == "pending"
+                assert get_erasure(fconn, es2)["physical_state"] == "pending"
+                assert c_seg in set(get_erasure(fconn, es1)["cut_texts"])
+                run_physical_erasure_pass(fconn, fl_store)
+                assert get_erasure(fconn, es1)["physical_state"] == "completed"
+                assert get_erasure(fconn, es2)["physical_state"] == "completed"
+                for key in fl_store.list_keys("segments/"):
+                    blob = fl_store.read_range(key, 0, fl_store.size(key))
+                    assert b"SEGPEND_A" not in blob
+                    assert b"SEGPEND_B" not in blob
+
+                # L1 #1 (Review v5): re-pulling an already-admitted erasure after a second confirmation
+                # MUST NOT mark it completed while its segment/repack tasks are still pending!
+                t_repull = add_texts(
+                    uconn, up_store, up_dict, up_acct, [NewTextInput(text="REPULL_SECRET_777", licenses=("CC0-1.0",))]
+                )[0]
+                decide_texts(uconn, up_acct, "admitted", [t_repull], reason="ok")
+                advance_commit_seq(uconn)
+                pull_from_upstream(fconn, fl_store, fl_dict, transport)
+                compact_staging(fconn, fl_store)
+
+                e_rp = ask_erasure(uconn, up_reader, [v1_erasure.Needle(text=t_repull, start=None, end=None, field=None, version=1)])
+                decide_erasure(uconn, up_store, up_dict, up_reader, up_acct, e_rp, "admitted")
+                advance_commit_seq(uconn)
+                pull_from_upstream(fconn, fl_store, fl_dict, transport)
+                assert get_erasure(fconn, e_rp)["physical_state"] == "pending"
+
+                # Second confirmation upstream triggers re-inclusion in follow feed while follower is still pending.
+                decide_erasure(uconn, up_store, up_dict, up_reader, up_acct, e_rp, "admitted", reason="confirm")
+                advance_commit_seq(uconn)
+                pull_from_upstream(fconn, fl_store, fl_dict, transport)
+                assert get_erasure(fconn, e_rp)["physical_state"] == "pending"
+                run_physical_erasure_pass(fconn, fl_store)
+                assert get_erasure(fconn, e_rp)["physical_state"] == "completed"
+                for key in fl_store.list_keys("segments/"):
+                    assert b"REPULL_SECRET_777" not in fl_store.read_range(key, 0, fl_store.size(key))
+    finally:
+        follower_pool.close()
+        with psycopg.connect(pg_admin_dsn, autocommit=True) as admin:
+            admin.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+                (follower_db,),
+            )
+            admin.execute(f'DROP DATABASE IF EXISTS "{follower_db}"')

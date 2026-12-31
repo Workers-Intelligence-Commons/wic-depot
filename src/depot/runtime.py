@@ -7,7 +7,7 @@ from depot.repositories.segment_dicts import ZstdDictStore
 from depot.repositories.segment_reader import ContentReader
 from depot.services.accounts import AccountService
 from depot.services.email_otp import EmailOtpAuthProvider
-from depot.services.erasure_worker import CacheInvalidator
+from depot.services.erasure_worker import CacheInvalidator, assert_pg_repack_available
 
 from .config import ServiceConfig, build_segment_store
 
@@ -76,12 +76,19 @@ class DepotRuntime:
         self._embedded_worker = None
         self._started = False
 
+    def check_pg_repack(self, *, require_cli: bool) -> None:
+        if not self.config.require_pg_repack:
+            return
+        with self.pool.connection() as conn:
+            assert_pg_repack_available(conn, require_cli=require_cli)
+
     def start(self) -> None:
         if self._started:
             return
         if self.config.auto_migrate:
             with self.pool.connection() as conn:
                 apply_migrations(conn)
+        self.check_pg_repack(require_cli=self.config.embedded_worker)
         self.invalidator.start()
         if not self.invalidator.wait_ready(timeout=10.0):
             self.invalidator.stop()
@@ -100,7 +107,7 @@ class DepotRuntime:
 
     def close(self) -> None:
         if self._embedded_worker is not None:
-            self._embedded_worker.stop()
+            self._embedded_worker.stop(timeout=30.0)
             self._embedded_worker = None
         self.invalidator.stop()
         if self._owns_worker_pool:

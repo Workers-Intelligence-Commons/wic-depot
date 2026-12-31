@@ -14,6 +14,7 @@ from ..repositories import catalog as catalog_repo
 from ..repositories import changes as changes_repo
 from ..repositories import database as db_repo
 from ..repositories import erasures as erasures_repo
+from ..repositories import snapshot_freeze as snapshot_freeze_repo
 from ..repositories.lookups import get_about, kind_names, owner_names, parse_entity_id
 from ..repositories.segment_reader import ContentReader
 from .snapshot_freeze import SnapshotFreezeInProgress, _read_parquet_rows, read_frozen_manifest
@@ -281,12 +282,57 @@ def get_snapshot_listing_page(
     after: Sequence | None = None,
     limit: int = 4096,
 ) -> dict:
-    """Return one cursor-paginated page of snapshot listing entries."""
+    """Return one cursor-paginated page of snapshot listing entries.
+
+    When a ready frozen Parquet archive has no long plain texts (so shard export_key ranges
+    are strictly monotonic across every listing entry), prune earlier shards and stop
+    reading as soon as limit + 1 entries after the cursor are collected.
+    """
     after_key = None
     if after is not None:
         if len(after) != 4:
             raise ValueError("after place must contain exactly 4 elements")
         after_key = _place_key(after)
+
+    removed_ids = erasures_repo.list_admitted_removed_ids(conn)
+    frozen_manifest = None
+    try:
+        frozen_manifest = read_frozen_manifest(conn, store, snapshot_id)
+    except (NotFound, SnapshotFreezeInProgress):
+        frozen_manifest = None
+
+    if frozen_manifest is not None and not frozen_manifest.get("has_long_plain", True):
+        page: list[dict] = []
+        for sh in frozen_manifest["shards"]:
+            if after_key is not None and int(sh["max_export_key"]) < after_key[0]:
+                continue
+            rows = _read_parquet_rows(store, sh["object_key"], int(sh["byte_size"]))
+            for r in rows:
+                tid = r["id"]
+                if tid in removed_ids:
+                    continue
+                built, _, _ = _entries_for_item(
+                    owner_name=r["owner"],
+                    num=int(r["text_num"]),
+                    tid=tid,
+                    revision=int(r["revision"]),
+                    kind=r["kind"],
+                    tags=list(r["tags"]),
+                    content_length=int(r["content_length"]),
+                    content_bytes=int(r["content_bytes"]),
+                )
+                entry = built[0]
+                if after_key is not None and _place_key(_place_of(entry)) <= after_key:
+                    continue
+                page.append(entry)
+                if len(page) > limit:
+                    break
+            if len(page) > limit:
+                break
+        has_more = len(page) > limit
+        page = page[:limit]
+        next_after = _place_of(page[-1]) if has_more and page else None
+        return {"entries": page, "after": next_after}
 
     entries, _, _ = load_snapshot_entries(conn, store, snapshot_id)
     if after_key is not None:
@@ -297,7 +343,38 @@ def get_snapshot_listing_page(
 
 
 def get_snapshot_listing_size(conn: psycopg.Connection, store: SegmentStore, snapshot_id: str) -> dict:
-    """Return total entry, long-text, and piece counts for a snapshot listing."""
+    """Return total entry, long-text, and piece counts without holding the full listing in RAM."""
+    removed_ids = erasures_repo.list_admitted_removed_ids(conn)
+    frozen_manifest = None
+    try:
+        frozen_manifest = read_frozen_manifest(conn, store, snapshot_id)
+    except (NotFound, SnapshotFreezeInProgress):
+        frozen_manifest = None
+
+    if frozen_manifest is not None:
+        total_entries = 0
+        long_texts = 0
+        total_pieces = 0
+        for sh in frozen_manifest["shards"]:
+            rows = _read_parquet_rows(store, sh["object_key"], int(sh["byte_size"]))
+            for r in rows:
+                if r["id"] in removed_ids:
+                    continue
+                c_len = int(r["content_length"])
+                if r["kind"] == "plain" and c_len > LONG_CHARS:
+                    cnt = pieces.count(c_len)
+                    long_texts += 1
+                    total_pieces += cnt
+                    total_entries += cnt
+                else:
+                    total_entries += 1
+        return {
+            "entries": total_entries,
+            "long_texts": long_texts,
+            "pieces": total_pieces,
+            "piece_characters": LONG_CHARS,
+        }
+
     entries, long_texts, total_pieces = load_snapshot_entries(conn, store, snapshot_id)
     return {
         "entries": len(entries),
@@ -313,7 +390,57 @@ def get_snapshot_sample(
     snapshot_id: str,
     points: int,
 ) -> list[dict]:
-    """Return evenly sampled whole-text entries from a snapshot listing."""
+    """Return evenly sampled whole-text entries, streaming frozen shards when available."""
+    removed_ids = erasures_repo.list_admitted_removed_ids(conn)
+    frozen_manifest = None
+    try:
+        frozen_manifest = read_frozen_manifest(conn, store, snapshot_id)
+    except (NotFound, SnapshotFreezeInProgress):
+        frozen_manifest = None
+
+    if frozen_manifest is not None:
+        # First pass counts whole texts, second picks only target indices (keeps <= points entries in RAM).
+        whole_total = 0
+        for sh in frozen_manifest["shards"]:
+            rows = _read_parquet_rows(store, sh["object_key"], int(sh["byte_size"]))
+            for r in rows:
+                if r["id"] in removed_ids:
+                    continue
+                if r["kind"] == "plain" and int(r["content_length"]) > LONG_CHARS:
+                    continue
+                whole_total += 1
+        if whole_total == 0:
+            return []
+        if whole_total <= points:
+            targets = set(range(whole_total))
+        else:
+            step = (whole_total - 1) / (points - 1) if points > 1 else 0
+            targets = {round(i * step) for i in range(points)}
+        picked: list[dict] = []
+        seen_idx = 0
+        for sh in frozen_manifest["shards"]:
+            rows = _read_parquet_rows(store, sh["object_key"], int(sh["byte_size"]))
+            for r in rows:
+                tid = r["id"]
+                if tid in removed_ids:
+                    continue
+                if r["kind"] == "plain" and int(r["content_length"]) > LONG_CHARS:
+                    continue
+                if seen_idx in targets:
+                    built, _, _ = _entries_for_item(
+                        owner_name=r["owner"],
+                        num=int(r["text_num"]),
+                        tid=tid,
+                        revision=int(r["revision"]),
+                        kind=r["kind"],
+                        tags=list(r["tags"]),
+                        content_length=int(r["content_length"]),
+                        content_bytes=int(r["content_bytes"]),
+                    )
+                    picked.append(built[0])
+                seen_idx += 1
+        return picked
+
     entries, _, _ = load_snapshot_entries(conn, store, snapshot_id)
     whole = [e for e in entries if e["piece"] is None]
     if len(whole) <= points:
@@ -323,8 +450,41 @@ def get_snapshot_sample(
     return [whole[i] for i in idxs]
 
 
-def get_snapshot_texts(conn: psycopg.Connection, snapshot_id: str, text_ids: Sequence[str]) -> dict[str, dict]:
-    """Return snapshot metadata for requested text IDs that belong to snapshot_id."""
+def get_snapshot_texts(
+    conn: psycopg.Connection,
+    snapshot_id: str,
+    text_ids: Sequence[str],
+    *,
+    store: SegmentStore | None = None,
+) -> dict[str, dict]:
+    """Return snapshot metadata for requested text IDs that belong to snapshot_id.
+
+    Falls back to export_key-pruned frozen Parquet shards when a ready archive exists
+    (so requests still succeed after old history partitions are dropped).
+    """
+    if store is not None:
+        snap = get_snapshot(conn, snapshot_id)
+        frozen_state = snapshot_freeze_repo.fetch_frozen_snapshot_state(conn, snap["pk"])
+        if frozen_state is not None and frozen_state[2] == "ready":
+            removed_ids = erasures_repo.list_admitted_removed_ids(conn)
+            wanted = {tid for tid in text_ids if tid not in removed_ids and ids.number(tid) is not None}
+            if not wanted:
+                return {}
+            ek_list = [ids.export_key(tid) for tid in wanted]
+            shards = snapshot_freeze_repo.find_snapshot_shards_covering_keys(conn, snap["pk"], ek_list)
+            out: dict[str, dict] = {}
+            for obj_key, byte_size in shards:
+                for r in _read_parquet_rows(store, obj_key, byte_size):
+                    tid = r["id"]
+                    if tid in wanted:
+                        out[tid] = {
+                            "revision": int(r["revision"]),
+                            "kind": r["kind"],
+                            "tags": list(r["tags"]),
+                            "bytes": int(r["content_bytes"]),
+                        }
+            return out
+
     sets = get_snapshot_sets(conn, snapshot_id)
     o_id_by_name = {v: k for k, v in owner_names(conn).items()}
     wanted_by_owner: dict[str, set[int]] = {}
@@ -334,7 +494,7 @@ def get_snapshot_texts(conn: psycopg.Connection, snapshot_id: str, text_ids: Seq
         if num is not None:
             wanted_by_owner.setdefault(oname, set()).add(num)
 
-    out: dict[str, dict] = {}
+    out = {}
     for _part_no, owner_name, bound, bm in sets:
         nums = [n for n in wanted_by_owner.get(owner_name, ()) if n in bm]
         if not nums:
@@ -367,6 +527,25 @@ def get_snapshot_held(conn: psycopg.Connection, snapshot_id: str, text_ids: Sequ
     return held
 
 
+def _lookup_live_frozen_revision_row(
+    conn: psycopg.Connection,
+    store: SegmentStore,
+    owner_id: int,
+    text_num: int,
+    text_id: str,
+    revision: int,
+) -> dict | None:
+    """Look up a historical revision from ready frozen Parquet shards only if the text is still live."""
+    if (owner_id, text_num) not in snapshot_freeze_repo.fetch_live_text_pairs(conn, [(owner_id, text_num)]):
+        return None
+    ek = ids.export_key(text_id)
+    for obj_key, byte_size in snapshot_freeze_repo.find_ready_shards_covering_export_key(conn, ek):
+        for r in _read_parquet_rows(store, obj_key, byte_size):
+            if r["id"] == text_id and int(r["revision"]) == revision:
+                return r
+    return None
+
+
 def load_content_bytes(
     conn: psycopg.Connection,
     reader: ContentReader,
@@ -375,9 +554,21 @@ def load_content_bytes(
 ) -> tuple[str, int, bytes]:
     """Load (kind_name, char_length, raw_utf8_bytes) for one text revision."""
     owner_id, text_num = parse_entity_id(conn, text_id)
-    kind_name, char_len, parts_json = catalog_repo.load_content_version_parts(
-        conn, owner_id, text_num, revision, text_id
-    )
+    try:
+        kind_name, char_len, parts_json = catalog_repo.load_content_version_parts(
+            conn, owner_id, text_num, revision, text_id
+        )
+    except NotFound:
+        frozen_row = _lookup_live_frozen_revision_row(conn, reader.store, owner_id, text_num, text_id, revision)
+        if frozen_row is None:
+            raise
+        c_ver = int(frozen_row["content_version"])
+        cv_row = erasures_repo.fetch_content_version_kind_and_parts(conn, owner_id, text_num, c_ver)
+        if cv_row is None:
+            raise
+        kind_name = str(frozen_row["kind"])
+        char_len = int(cv_row[1])
+        parts_json = cv_row[2] or []
     if not parts_json:
         return kind_name, char_len, b""
     part_keys = [(owner_id, text_num, bytes.fromhex(p["hash"])) for p in parts_json]
@@ -469,6 +660,8 @@ def find_quotes(
 def find_credits(
     conn: psycopg.Connection,
     asked: Sequence[tuple[str, int]],
+    *,
+    store: SegmentStore | None = None,
 ) -> list[dict]:
     """Return public credit metadata and scores for each requested (text_id, revision)."""
     k_names = kind_names(conn)
@@ -476,25 +669,51 @@ def find_credits(
     out: list[dict] = []
     for text_id, revision in asked:
         oid, tnum = parse_entity_id(conn, text_id)
-        kind_id, title, authors, address, lic_ids, tag_ids, notice_id, score_rows = (
-            catalog_repo.load_text_credit_row(conn, oid, tnum, revision, text_id)
-        )
-        scores = [
-            {"name": sname, "value": float(val), "content_version": int(cver)}
-            for sname, val, cver in score_rows
-        ]
-        out.append(
-            {
-                "kind": k_names[int(kind_id)],
-                "title": title,
-                "authors": authors,
-                "address": address,
-                "licenses": sorted(lic_codes[int(lid)] for lid in lic_ids),
-                "tags": sorted(tag_names[int(tid)] for tid in tag_ids),
-                "notice": None if notice_id is None else str(int(notice_id)),
-                "scores": scores,
-            }
-        )
+        try:
+            kind_id, title, authors, address, lic_ids, tag_ids, notice_id, score_rows = (
+                catalog_repo.load_text_credit_row(conn, oid, tnum, revision, text_id)
+            )
+            scores = [
+                {"name": sname, "value": float(val), "content_version": int(cver)}
+                for sname, val, cver in score_rows
+            ]
+            out.append(
+                {
+                    "kind": k_names[int(kind_id)],
+                    "title": title,
+                    "authors": authors,
+                    "address": address,
+                    "licenses": sorted(lic_codes[int(lid)] for lid in lic_ids),
+                    "tags": sorted(tag_names[int(tid)] for tid in tag_ids),
+                    "notice": None if notice_id is None else str(int(notice_id)),
+                    "scores": scores,
+                }
+            )
+        except NotFound:
+            if store is None:
+                raise
+            frozen_row = _lookup_live_frozen_revision_row(conn, store, oid, tnum, text_id, revision)
+            if frozen_row is None:
+                raise
+            raw_authors = frozen_row["authors"]
+            parsed_authors = json.loads(raw_authors) if isinstance(raw_authors, str) else raw_authors
+            score_rows = catalog_repo.fetch_text_scores(conn, oid, tnum)
+            scores = [
+                {"name": sname, "value": float(val), "content_version": int(cver)}
+                for sname, val, cver in score_rows
+            ]
+            out.append(
+                {
+                    "kind": str(frozen_row["kind"]),
+                    "title": frozen_row["title"],
+                    "authors": parsed_authors,
+                    "address": frozen_row["address"],
+                    "licenses": sorted(frozen_row["licenses"]),
+                    "tags": sorted(frozen_row["tags"]),
+                    "notice": None if frozen_row["notice_id"] is None else str(int(frozen_row["notice_id"])),
+                    "scores": scores,
+                }
+            )
     return out
 
 
@@ -519,8 +738,8 @@ def list_public_erasures(conn: psycopg.Connection, *, since: int = 0) -> dict:
     rows = erasures_repo.list_admitted_erasures_since(conn, since)
     mark = int(rows[-1][0]) if rows else since
     erasures_out = []
-    for _seq, oid, e_num, chg_id, needles, removed_texts in rows:
-        touched = sorted({n["text"] for n in (needles or [])} | set(removed_texts or []))
+    for _seq, oid, e_num, chg_id, needles, removed_texts, cut_texts in rows:
+        touched = sorted({n["text"] for n in (needles or [])} | set(removed_texts or []) | set(cut_texts or []))
         erasures_out.append(
             {
                 "id": ids.make(owners[int(oid)], int(e_num)),

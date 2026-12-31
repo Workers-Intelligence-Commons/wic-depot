@@ -148,13 +148,14 @@ def fetch_erasures_for_changes(conn: psycopg.Connection, change_ids: Sequence[in
     return conn.execute(
         """
         SELECT owner_id, erasure_num, change_id, status, physical_state, reason,
-               needles, erased, removed_texts, asked_at, decided_at
+               needles, erased, removed_texts, asked_at, decided_at, cut_texts
         FROM erasures
-        WHERE change_id = ANY(%s) OR id IN (
+        WHERE (change_id = ANY(%s) OR id IN (
             SELECT e.id FROM erasures e
             JOIN decisions d ON d.id = ANY(e.decision_ids)
             WHERE d.change_id = ANY(%s)
-        )
+        ))
+          AND needles <> '[]'::JSONB
         ORDER BY id
         """,
         (list(change_ids), list(change_ids)),

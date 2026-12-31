@@ -1,4 +1,4 @@
-"""Thin CLI controller for wic-depot (zero SQL queries; delegates to depot.services/repositories)."""
+"""Thin CLI controller for wic-depot (zero SQL queries; delegates to depot.services)."""
 
 import argparse
 import json
@@ -95,10 +95,11 @@ def cmd_serve(args) -> int:
 def cmd_worker(args) -> int:
     cfg = _config()
     rt = DepotRuntime(cfg, store=build_segment_store(cfg))
-    if cfg.auto_migrate:
-        with rt.pool.connection() as conn:
-            migrate_database(conn)
     try:
+        if cfg.auto_migrate:
+            with rt.pool.connection() as conn:
+                migrate_database(conn)
+        rt.check_pg_repack(require_cli=True)
         run_worker_forever(rt, poll_seconds=args.poll)
     finally:
         rt.close()

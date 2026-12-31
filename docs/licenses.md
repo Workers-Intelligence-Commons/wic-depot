@@ -76,7 +76,7 @@ distribute it.
 | python (Docker's official image, Debian trixie slim) | 3.14 | PSF-2.0 for Python; each Debian package its own license | the app and worker base image |
 | oven/bun (Bun's official image, its `bun` command) | 1.4.4 | MIT for Bun; it links JavaScriptCore and parts of WebKit under LGPL-2.0, and other libraries under their own licenses (its `LICENSE.md`) | builds the interface |
 | ghcr.io/astral-sh/uv (uv's official image, on Debian trixie slim with Python) | python3.14-trixie-slim | MIT OR Apache-2.0 for uv; PSF-2.0 for Python; each Debian package its own license | installs the libraries, in the stage that builds |
-| postgres (Docker's official image, Alpine Linux) | 17-alpine | PostgreSQL License; each Alpine package its own license | stores depot metadata and job queues |
+| postgres (Docker's official image, Alpine Linux) | 19-alpine | PostgreSQL License; each Alpine package its own license | stores depot metadata and job queues |
 | rustfs/rustfs | pinned by digest | Apache-2.0 | S3-compatible immutable segment store |
 
 The browser tests run the headless Chromium that Playwright downloads

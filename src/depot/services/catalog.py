@@ -1,5 +1,6 @@
 """Catalog service: content creation, updates, decisions, credits, tags, and scores (zero SQL)."""
 
+import json
 import math
 from collections import defaultdict
 from collections.abc import Sequence
@@ -7,12 +8,13 @@ from dataclasses import dataclass
 
 import psycopg
 
-from ..domain import ids, kinds, licenses, parts, policy
+from ..domain import erasure, ids, kinds, licenses, parts, policy, quotes
 from ..domain.errors import NotFound, Refused
 from ..domain.policy import combine_status
 from ..domain.status import ADMITTED, UNDER_REVIEW, status_to_int, status_to_str
 from ..ports.segment_store import SegmentStore
 from ..repositories import catalog as repo
+from ..repositories import erasures as erasures_repo
 from ..repositories.changes import latest_change_id, record_change
 from ..repositories.counts import CountDelta, record_deltas
 from ..repositories.lookups import (
@@ -28,6 +30,64 @@ from ..repositories.lookups import (
 )
 from ..repositories.segment_dicts import ZstdDictStore
 from ..repositories.segment_reader import ContentReader
+
+
+def _screen_conversation_texts(parsed: dict, entries: list[dict]) -> None:
+    """Reject a conversation if any text-carrying value holds an admitted erased passage."""
+    if entries and erasure.holds_erased_fast(erasure.conversation_texts(parsed), entries):
+        raise Refused("conversation contains an erased passage")
+
+
+def _check_quoted_targets_against_erasures(
+    conn: psycopg.Connection,
+    cur: psycopg.Cursor,
+    store: SegmentStore | None,
+    dict_store: ZstdDictStore | None,
+    parsed: dict,
+) -> None:
+    """Reject conversations quoting erased texts or referencing stale/ambiguous cut excerpts.
+
+    Must run inside the write transaction AFTER locking quoted target texts FOR SHARE so
+    PostgreSQL EvalPlanQual re-reads cannot silently bypass a concurrent erasure.
+    """
+    target_ids = quotes.quoted(parsed)
+    if not target_ids:
+        return
+    erasure_rows = erasures_repo.fetch_admitted_erasures_for_texts(cur, target_ids)
+    if not erasure_rows:
+        return
+    removed_set = {tid for rem, _cut in erasure_rows for tid in (rem or [])}
+    cut_set = {tid for _rem, cut in erasure_rows for tid in (cut or [])}
+    for tid in target_ids:
+        if tid in removed_set:
+            raise Refused(f"cannot quote erased text {tid}")
+
+    hit_cuts = {tid for tid in target_ids if tid in cut_set}
+    if not hit_cuts:
+        return
+
+    reader = ContentReader(store, dict_store)
+    live_texts_cache: dict[str, list[str]] = {}
+    for block in quotes.excerpts(parsed):
+        source = block["source"]
+        if source not in hit_cuts:
+            continue
+        selector = block["selector"]
+        if not any(selector.get(k) for k in ("exact", "prefix", "suffix")):
+            continue
+        if source not in live_texts_cache:
+            s_oid, s_num = parse_entity_id(cur, source)
+            versions_out: list[str] = []
+            for _ver, _kid, parts_json in erasures_repo.fetch_content_versions_for_text(cur, s_oid, s_num):
+                if not parts_json:
+                    versions_out.append("")
+                    continue
+                part_keys = [(s_oid, s_num, bytes.fromhex(p["hash"])) for p in parts_json]
+                raw_map = reader.read_batch(conn, part_keys)
+                versions_out.append(b"".join(raw_map[k] for k in part_keys).decode("utf-8"))
+            live_texts_cache[source] = versions_out
+        if not any(len(quotes.find(ver_text, selector)) == 1 for ver_text in live_texts_cache[source]):
+            raise Refused(f"excerpt selector no longer matches cut text {source}")
 
 
 @dataclass(frozen=True)
@@ -73,16 +133,36 @@ def add_texts(
     owner_name = about["name"]
     kind_schemas = kind_map(conn)
 
-    for item in items:
+    parsed_conversations: dict[int, dict] = {}
+    pre_erasure_seq = 0
+    for idx, item in enumerate(items):
         if item.kind not in kind_schemas:
             raise Refused(f"unknown kind {item.kind!r}")
         _, schema = kind_schemas[item.kind]
         kinds.check_content(item.kind, schema, item.text)
+        if item.kind == "conversation":
+            parsed_conversations[idx] = json.loads(item.text)
+
+    # Pre-lock vectorized erased-passage scan (holds zero DB locks during scanning).
+    if parsed_conversations:
+        pre_erasure_seq, pre_entries = erasures_repo.fetch_admitted_erased_entries_since(conn, 0)
+        for parsed_conv in parsed_conversations.values():
+            _screen_conversation_texts(parsed_conv, pre_entries)
 
     created_ids: list[str] = []
     deltas: list[CountDelta] = []
 
     with conn.transaction(), conn.cursor() as cur:
+        # Global lock DAG: erasures -> texts_current (asc) -> texts -> decisions -> notices -> erasures_admitted.
+        if parsed_conversations:
+            all_quoted_pairs: set[tuple[int, int]] = set()
+            for idx in parsed_conversations:
+                all_quoted_pairs.update(repo.resolve_quote_target_pairs(cur, items[idx].text))
+            if all_quoted_pairs:
+                repo.lock_texts_for_share(cur, sorted(all_quoted_pairs))
+            for parsed_conv in parsed_conversations.values():
+                _check_quoted_targets_against_erasures(conn, cur, store, dict_store, parsed_conv)
+
         owner_id = owner_id_by_name(cur, owner_name)
         change_id = record_change(cur, "add")
         first_num = next_id(cur, "texts", len(items))
@@ -164,6 +244,13 @@ def add_texts(
                 deltas.append(CountDelta("tag", tag_name, 1, char_len, byte_len))
             for lic_code in dict.fromkeys(item.licenses):
                 deltas.append(CountDelta("license", lic_code, 1, char_len, byte_len))
+
+        if parsed_conversations:
+            erasures_repo.lock_erasures_admitted_for_share(cur)
+            _new_seq, delta_entries = erasures_repo.fetch_admitted_erased_entries_since(cur, pre_erasure_seq)
+            if delta_entries:
+                for parsed_conv in parsed_conversations.values():
+                    _screen_conversation_texts(parsed_conv, delta_entries)
 
         repo.insert_decision_target_bitmap(cur, decision_id, owner_id, targets)
         deltas.append(CountDelta("decision", ids.make(owner_name, dec_num), len(targets), 0, 0))
@@ -324,10 +411,30 @@ def change_content(
     kind_schemas = kind_map(conn)
     k_names = kind_names(conn)
 
+    info = repo.fetch_text_kind_name(conn, text_id)
+    if info is None:
+        raise NotFound(f"text {text_id} not found")
+    pre_owner, pre_num, pre_kind = info
+    parsed_new_conv: dict | None = None
+    pre_erasure_seq = 0
+    if pre_kind == "conversation":
+        _, pre_schema = kind_schemas[pre_kind]
+        kinds.check_content(pre_kind, pre_schema, new_text)
+        parsed_new_conv = json.loads(new_text)
+        pre_erasure_seq, pre_entries = erasures_repo.fetch_admitted_erased_entries_since(conn, 0)
+        _screen_conversation_texts(parsed_new_conv, pre_entries)
+
     with conn.transaction(), conn.cursor() as cur:
-        rows = repo.fetch_current_rows(cur, [text_id])
-        if not rows:
-            raise NotFound(f"text {text_id} not found")
+        if parsed_new_conv is not None:
+            quoted_pairs = repo.resolve_quote_target_pairs(cur, new_text)
+            rows = repo.lock_text_and_quoted_targets(cur, (pre_owner, pre_num), quoted_pairs)
+            if not rows:
+                raise NotFound(f"text {text_id} not found")
+            _check_quoted_targets_against_erasures(conn, cur, store, dict_store, parsed_new_conv)
+        else:
+            rows = repo.fetch_current_rows_by_pairs(cur, [(pre_owner, pre_num)])
+            if not rows:
+                raise NotFound(f"text {text_id} not found")
         r = rows[0]
         t_owner, t_num, rev, _old_chg, old_status, kind_id = (
             int(r[0]), int(r[1]), int(r[2]), int(r[3]), int(r[4]), int(r[5])
@@ -393,6 +500,11 @@ def change_content(
             text_num=t_num,
         )
         if kind_name == "conversation":
+            if parsed_new_conv is not None:
+                erasures_repo.lock_erasures_admitted_for_share(cur)
+                _new_seq, delta_entries = erasures_repo.fetch_admitted_erased_entries_since(cur, pre_erasure_seq)
+                if delta_entries:
+                    _screen_conversation_texts(parsed_new_conv, delta_entries)
             repo.index_quotes(cur, t_owner, t_num, new_ver, new_text)
 
         deltas = [
@@ -521,21 +633,23 @@ def edit_credits(
         change_id = record_change(cur, "credits")
         repo.archive_rows(cur, rows)
 
-        new_notice_id = old_notice_id
-        if patch.clear_notice:
-            new_notice_id = None
-        elif patch.notice is not None:
-            new_notice_id = repo.insert_notice(cur, owner_id_by_name(cur, owner_name), change_id, patch.notice)
-
+        # Global id_counters lock order: decisions before notices (matches add_texts).
+        owner_id = owner_id_by_name(cur, owner_name)
         dec_id, dec_num = repo.record_decision(
             cur,
-            owner_id=owner_id_by_name(cur, owner_name),
+            owner_id=owner_id,
             change_id=change_id,
             account_id=account_id,
             status_code=UNDER_REVIEW,
             reason=policy.credits_change(changed_fields),
             targets={t_owner: [t_num]},
         )
+
+        new_notice_id = old_notice_id
+        if patch.clear_notice:
+            new_notice_id = None
+        elif patch.notice is not None:
+            new_notice_id = repo.insert_notice(cur, owner_id, change_id, patch.notice)
 
         repo.update_text_credits_row(
             cur,

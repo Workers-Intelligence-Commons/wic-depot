@@ -13,7 +13,8 @@ from depot.repositories.database import (
     advisory_unlock,
     try_advisory_lock,
 )
-from depot.repositories.jobs import claim_next_job, fail_job, finish_job, recover_expired_leases, requeue_job
+from depot.repositories.erasure_worker import fetch_retryable_pending_erasure_ids
+from depot.repositories.jobs import claim_next_job, enqueue_job, fail_job, finish_job, recover_expired_leases, requeue_job
 from depot.repositories.segment_compactor import compact_staging, merge_l0_segments
 from depot.services.email_otp import purge_expired_otp_challenges
 from depot.services.erasure_worker import run_physical_erasure_pass, sweep_obsolete_segments
@@ -31,8 +32,9 @@ def run_maintenance_tick(
     *,
     pool: DatabasePool | None = None,
     compact_min_bytes: int | None = None,
+    erasure_retry_backoff_seconds: float = 60.0,
 ) -> dict:
-    """Seal commit_seq, flush count_deltas, sweep obsolete segments, compact staging, and merge L0."""
+    """Seal commit_seq, flush count_deltas, sweep obsolete segments, retry pending erasures, compact staging, and merge L0."""
     target_pool = runtime.worker_pool if pool is None else pool
     threshold = runtime.config.compact_min_bytes if compact_min_bytes is None else compact_min_bytes
     with target_pool.connection() as conn:
@@ -43,6 +45,18 @@ def run_maintenance_tick(
             deltas_flushed = flush_count_deltas(conn)
             otp_purged = purge_expired_otp_challenges(conn)
             swept = sweep_obsolete_segments(conn, runtime.store)
+            retry_ids = fetch_retryable_pending_erasure_ids(
+                conn, failed_backoff_seconds=erasure_retry_backoff_seconds
+            )
+            for eid in retry_ids:
+                enqueue_job(
+                    conn,
+                    kind="erasure",
+                    spec={"erasure_id": eid},
+                    priority=1,
+                    dedup_key=f"erasure:{eid}",
+                    ignore_existing=True,
+                )
             compacted = compact_staging(conn, runtime.store, min_bytes=threshold)
             merged = merge_l0_segments(conn, runtime.store)
         finally:
@@ -52,6 +66,7 @@ def run_maintenance_tick(
         "deltas_flushed": deltas_flushed,
         "otp_purged": otp_purged,
         "obsolete_swept": swept,
+        "erasures_requeued": len(retry_ids),
         "segments_compacted": len(compacted),
         "segments_merged": len(merged),
     }

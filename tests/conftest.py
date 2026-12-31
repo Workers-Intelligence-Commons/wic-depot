@@ -14,7 +14,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from depot.adapters import LocalSegmentStore, S3Config, S3SegmentStore
 from depot.repositories.database import DatabasePool, apply_migrations
 
-POSTGRES_IMAGE = "postgres:17-alpine"
+POSTGRES_IMAGE = "postgres:19-alpine"
 RUSTFS_IMAGE = "rustfs/rustfs:latest"
 LABEL = "wic-depot-test=1"
 

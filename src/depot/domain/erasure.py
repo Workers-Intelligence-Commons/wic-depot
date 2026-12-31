@@ -70,6 +70,8 @@ import json
 from collections.abc import Callable, Iterable, Iterator
 from typing import NamedTuple
 
+import numpy as np
+
 from . import quotes
 from .errors import Refused
 from .kinds import PLAIN
@@ -671,6 +673,8 @@ def holds_erased(strings: Iterable, erased: list[dict]) -> bool:
     read once, holding a block and the longest length at a time."""
     wanted: dict[int, set[bytes]] = {}
     for one in erased:
+        if int(one["length"]) <= 0:
+            continue
         wanted.setdefault(one["length"], set()).add(bytes(one["hash_a"]))
     if not wanted:
         return False
@@ -706,18 +710,127 @@ def strings_of(value) -> list[str]:
     return []
 
 
-def rolling(passage: str, value: int = 0) -> int:
-    """The polynomial hash of passage: the sum of number(c_k) x
-    base^(L-1-k) modulo MODULUS, for its L characters c_k; with value, the
-    hash of a string that goes on from one whose hash is value."""
-    base = _number(b"base") or 1
-    numbers = {}
-    for character in passage:
-        if character not in numbers:
-            numbers[character] = _number(b"character" + character.encode("utf-8", "surrogatepass"))
-        value = (value * base + numbers[character]) % MODULUS
-    return value
+def conversation_texts(conversation: dict) -> list[str]:
+    """Return only text-carrying string values of a conversation (plus excerpt selectors).
+
+    Excludes JSON object keys and structural enum fields such as role, type, id, name, or harness.
+    """
+    collected: list[str] = []
+
+    def _capture(value: str) -> str:
+        collected.append(value)
+        return value
+
+    _texts_mapped(conversation, _capture)
+    for block in quotes.excerpts(conversation):
+        selector = block.get("selector") or {}
+        for key in ("prefix", "exact", "suffix"):
+            val = selector.get(key)
+            if isinstance(val, str) and val:
+                collected.append(val)
+    return collected
 
 
 def _number(what: bytes) -> int:
     return int.from_bytes(hashlib.sha256(DOMAIN + what).digest()[:8], "big") % MODULUS
+
+
+_BASE = _number(b"base") or 1
+_CHAR_NUMS: dict[str, int] = {}
+
+
+def _char_number(character: str) -> int:
+    num = _CHAR_NUMS.get(character)
+    if num is None:
+        num = _number(b"character" + character.encode("utf-8", "surrogatepass"))
+        _CHAR_NUMS[character] = num
+    return num
+
+
+def _mul_mod_mersenne61(a: np.ndarray, b: int) -> np.ndarray:
+    """Compute exact (a * b) % (2^61 - 1) for uint64 array a and int b < 2^61."""
+    mod = np.uint64(MODULUS)
+    mask31 = np.uint64((1 << 31) - 1)
+    mask30 = np.uint64((1 << 30) - 1)
+    a_lo = a & mask31
+    a_hi = a >> np.uint64(31)
+    b_lo = np.uint64(b & ((1 << 31) - 1))
+    b_hi = np.uint64(b >> 31)
+    p0 = a_lo * b_lo
+    mid = a_lo * b_hi + a_hi * b_lo
+    p2 = (a_hi * b_hi) << np.uint64(1)
+    mid_mod = ((mid & mask30) << np.uint64(31)) + (mid >> np.uint64(30))
+    res = (p0 & mod) + (p0 >> np.uint64(61)) + mid_mod + p2
+    res = (res & mod) + (res >> np.uint64(61))
+    res = (res & mod) + (res >> np.uint64(61))
+    return np.where(res == mod, np.uint64(0), res)
+
+
+def holds_erased_fast(strings: Iterable[str], erased: list[dict]) -> bool:
+    """Fast vectorized hash_b pre-filter with SHA-256 confirmation for erased passage checks.
+
+    Falls back to holds_erased for any legacy entries missing hash_b.
+    """
+    if not erased:
+        return False
+    str_list = list(strings)
+    if not str_list:
+        return False
+
+    by_len: dict[int, dict[int, set[bytes]]] = {}
+    legacy: list[dict] = []
+    for one in erased:
+        if int(one["length"]) <= 0:
+            continue
+        hb = one.get("hash_b")
+        if hb is None:
+            legacy.append(one)
+            continue
+        hb_int = int.from_bytes(bytes(hb), "big")
+        by_len.setdefault(int(one["length"]), {}).setdefault(hb_int, set()).add(bytes(one["hash_a"]))
+
+    if by_len:
+        min_len = min(by_len)
+        powers = {length: pow(_BASE, length, MODULUS) for length in by_len}
+        targets_by_len = {
+            length: np.fromiter(hb_map.keys(), dtype=np.uint64, count=len(hb_map))
+            for length, hb_map in by_len.items()
+        }
+        mod = np.uint64(MODULUS)
+        for s in str_list:
+            n = len(s)
+            if n < min_len:
+                continue
+            prefix = [0] * (n + 1)
+            h = 0
+            for idx, ch in enumerate(s):
+                h = (h * _BASE + _char_number(ch)) % MODULUS
+                prefix[idx + 1] = h
+            arr = np.array(prefix, dtype=np.uint64)
+            for length, hb_map in by_len.items():
+                if length > n:
+                    continue
+                prod = _mul_mod_mersenne61(arr[: n - length + 1], powers[length])
+                diff = arr[length:] + mod - prod
+                sub = (diff & mod) + (diff >> np.uint64(61))
+                sub = np.where(sub >= mod, sub - mod, sub)
+                mask = np.isin(sub, targets_by_len[length])
+                if np.any(mask):
+                    for pos in np.flatnonzero(mask):
+                        i = int(pos)
+                        digest = hashlib.sha256(s[i : i + length].encode("utf-8", "surrogatepass")).digest()
+                        if digest in hb_map[int(sub[i])]:
+                            return True
+
+    if legacy:
+        return holds_erased(str_list, legacy)
+    return False
+
+
+def rolling(passage: str, value: int = 0) -> int:
+    """The polynomial hash of passage: the sum of number(c_k) x
+    base^(L-1-k) modulo MODULUS, for its L characters c_k; with value, the
+    hash of a string that goes on from one whose hash is value."""
+    for character in passage:
+        value = (value * _BASE + _char_number(character)) % MODULUS
+    return value

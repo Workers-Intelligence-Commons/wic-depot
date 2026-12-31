@@ -107,8 +107,13 @@ def enqueue_job(
     dedup_key: str | None = None,
     account_id: int | None = None,
     targets: dict[int, list[int] | BitMap] | None = None,
+    ignore_existing: bool = False,
 ) -> int:
-    """Insert a queued job and optional roaring bitmap targets. Raises JobBusy on active dedup conflict."""
+    """Insert a queued job and optional roaring bitmap targets.
+
+    Raises JobBusy on active dedup conflict unless ignore_existing=True, in which
+    case the existing active job ID is returned without aborting the transaction.
+    """
     if not kind.strip():
         raise Refused("job kind must be non-empty")
     _check_spec_safe(spec)
@@ -125,17 +130,40 @@ def enqueue_job(
             total += len(bm)
 
     def _insert(cur) -> int:
-        try:
+        if ignore_existing and dedup_key is not None:
             row = cur.execute(
                 """
                 INSERT INTO jobs (kind, state, priority, dedup_key, spec, account_id, total_count)
                 VALUES (%s, 'queued', %s, %s, %s::JSONB, %s, %s)
+                ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL AND state IN ('queued', 'running')
+                DO NOTHING
                 RETURNING id
                 """,
                 (kind.strip(), priority, dedup_key, json.dumps(spec), account_id, total),
             ).fetchone()
-        except psycopg.errors.UniqueViolation as err:
-            raise JobBusy(f"an active job already holds dedup key {dedup_key!r}") from err
+            if row is None:
+                existing = cur.execute(
+                    """
+                    SELECT id FROM jobs
+                    WHERE dedup_key = %s AND state IN ('queued', 'running')
+                    """,
+                    (dedup_key,),
+                ).fetchone()
+                if existing is None:
+                    raise JobBusy(f"an active job conflicted on dedup key {dedup_key!r}")
+                return int(existing[0])
+        else:
+            try:
+                row = cur.execute(
+                    """
+                    INSERT INTO jobs (kind, state, priority, dedup_key, spec, account_id, total_count)
+                    VALUES (%s, 'queued', %s, %s, %s::JSONB, %s, %s)
+                    RETURNING id
+                    """,
+                    (kind.strip(), priority, dedup_key, json.dumps(spec), account_id, total),
+                ).fetchone()
+            except psycopg.errors.UniqueViolation as err:
+                raise JobBusy(f"an active job already holds dedup key {dedup_key!r}") from err
         job_id = int(row[0])
         if serialized_targets:
             cur.executemany(

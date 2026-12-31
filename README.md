@@ -2,7 +2,7 @@
 
 A depot stores texts and structured items for model training, with their licenses, credits, decisions, erasures, and snapshots. Every item carries its license and its credits. Only a human admits or refuses an item. A snapshot freezes the set of texts admitted at one moment so later work can read the same set again. An admitted erasure removes the targeted passages from PostgreSQL, sealed segments, caches, and frozen Parquet archives.
 
-A v2 depot stores metadata in PostgreSQL 17 and content in immutable object segments. Those segments live in a local directory or an S3-compatible store, for example RustFS, Garage, or SeaweedFS. A stateless FastAPI and Granian process serves HTTP requests, and a separate worker process handles background jobs and maintenance.
+A v2 depot stores metadata in PostgreSQL 19 and content in immutable object segments. Those segments live in a local directory or an S3-compatible store, for example RustFS, Garage, or SeaweedFS. A stateless FastAPI and Granian process serves HTTP requests, and a background worker runs either as an embedded thread inside `depot serve` or as a separate `depot worker` process.
 
 ## Authentication and privacy
 
@@ -17,7 +17,7 @@ depot decision contact <decision_id>
 
 ## Local development with Docker Compose
 
-Clone the repository with submodules and start the local development stack (PostgreSQL 17, RustFS, and a single `depot` container on `http://127.0.0.1:8000` with `DEPOT_EMBEDDED_WORKER=true`):
+Clone the repository with submodules and start the local development stack (PostgreSQL 19, RustFS, and a single `depot` container on `http://127.0.0.1:8000` with `DEPOT_EMBEDDED_WORKER=true`):
 
 ```sh
 git clone --recurse-submodules https://github.com/Workers-Intelligence-Commons/wic-depot
@@ -29,7 +29,7 @@ All settings already have local-development defaults in `compose.dev.yaml`. Copy
 
 ## Running without Docker
 
-Running without Docker requires Python 3.14, [uv](https://docs.astral.sh/uv/), PostgreSQL 17, and [Bun](https://bun.sh) for building the browser interface.
+Running without Docker requires Python 3.14, [uv](https://docs.astral.sh/uv/), PostgreSQL 19, and [Bun](https://bun.sh) for building the browser interface.
 
 ```sh
 uv sync
@@ -74,7 +74,7 @@ The web interface uses `/api/` for session login, structured search, content wri
 
 | Variable | Purpose |
 | --- | --- |
-| `DEPOT_POSTGRES_DSN` | PostgreSQL 17 connection URI |
+| `DEPOT_POSTGRES_DSN` | PostgreSQL 19 connection URI |
 | `DEPOT_IDENTITY_SECRET` | HMAC secret for hashing private `account_links.subject_hash` values |
 | `DEPOT_SEGMENT_BACKEND` | `s3` (default in Compose) or `local` |
 | `DEPOT_SEGMENTS_DIR` | Local directory when `DEPOT_SEGMENT_BACKEND=local` |
@@ -85,6 +85,7 @@ The web interface uses `/api/` for session login, structured search, content wri
 | `DEPOT_URL`, `DEPOT_HOSTS` | Public URL and allowed `Host` header names |
 | `DEPOT_REQUEST_BYTES`, `DEPOT_MAX_JSON_VALUES`, `DEPOT_REQUEST_SECONDS` | Request body size, JSON value count, and timeout limits enforced on incoming HTTP requests |
 | `DEPOT_EMBEDDED_WORKER` | Run the background job and maintenance loop inside `depot serve` as a daemon thread (default `false`; `true` in `compose.dev.yaml`). When `false`, run `depot worker` separately. |
+| `DEPOT_REQUIRE_PG_REPACK` | Fail fast at startup when the PostgreSQL `pg_repack` extension (and the `pg_repack` CLI binary on workers) is missing (default `true`; `false` in `compose.dev.yaml` for local dev). |
 | `DEPOT_MIGRATIONS_DIR` | Override location of numbered `.sql` migration files |
 
 ## Backups

@@ -1,6 +1,7 @@
 """Stateless snapshot sizes cache stored in SegmentStore (14 bytes per item)."""
 
 import json
+import uuid
 
 import numpy as np
 import psycopg
@@ -81,8 +82,16 @@ def build_sizes_cache(
         order = np.lexsort((entries["number"], entries["owner"], -entries["length"]))
         entries = entries[order]
 
-    bin_key = sizes_cache_key(snapshot_id)
     meta_key = _meta_key(snapshot_id)
+    old_bin_key = None
+    if store.exists(meta_key):
+        try:
+            old_meta = json.loads(store.read_range(meta_key, 0, store.size(meta_key)).decode("utf-8"))
+            old_bin_key = old_meta.get("bin_key")
+        except Exception:
+            old_bin_key = None
+
+    bin_key = f"caches/sizes/{snapshot_id}-{uuid.uuid4().hex[:12]}.bin"
     raw_bin = entries.tobytes()
     stored = store.put(bin_key, raw_bin)
     meta = {
@@ -92,8 +101,11 @@ def build_sizes_cache(
         "entry_count": int(len(entries)),
         "entry_size": ENTRY_SIZE,
         "byte_size": stored.byte_size,
+        "bin_key": bin_key,
     }
     store.put(meta_key, json.dumps(meta).encode("utf-8"))
+    if old_bin_key and old_bin_key != bin_key:
+        store.delete(old_bin_key)
     return meta
 
 
@@ -125,7 +137,7 @@ def read_sizes_page(
     meta = _load_meta(store, snapshot_id)
     total = int(meta["entry_count"])
     owners: list[str] = meta["owners"]
-    bin_key = sizes_cache_key(snapshot_id)
+    bin_key = meta.get("bin_key") or sizes_cache_key(snapshot_id)
     o_id_by_name = {v: k for k, v in owner_names(conn).items()}
 
     start = 0 if after is None else int(after) + 1

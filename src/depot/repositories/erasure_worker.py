@@ -10,6 +10,10 @@ import psycopg
 _IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 
 
+class SegmentSwapRace(Exception):
+    """Raised when a concurrent erasure deleted a row before swap_segment_pointers updated it."""
+
+
 def open_listen_connection(dsn: str, channel: str) -> psycopg.Connection:
     """Open a dedicated autocommit LISTEN connection without prepared statements."""
     if not _IDENT_RE.match(channel):
@@ -164,16 +168,21 @@ def swap_segment_pointers(
         (object_key, level, min_export_key, max_export_key, byte_size, part_count, sha256, dedicated),
     ).fetchone()
     new_seg_id = int(new_seg_row[0])
+    updated_count = 0
     with conn.cursor() as cur:
-        cur.executemany(
-            """
-            UPDATE content_locations
-            SET segment_id = %s, byte_offset = %s, byte_length = %s
-            WHERE owner_id = %s AND text_num = %s AND sha256 = %s
-              AND storage = 'segment' AND segment_id = %s
-            """,
-            [(new_seg_id, off, ln, o, n, h, old_segment_id) for o, n, h, off, ln in entries],
-        )
+        for o, n, h, off, ln in entries:
+            cur.execute(
+                """
+                UPDATE content_locations
+                SET segment_id = %s, byte_offset = %s, byte_length = %s
+                WHERE owner_id = %s AND text_num = %s AND sha256 = %s
+                  AND storage = 'segment' AND segment_id = %s
+                """,
+                (new_seg_id, off, ln, o, n, h, old_segment_id),
+            )
+            updated_count += int(cur.rowcount or 0)
+    if updated_count < len(entries):
+        raise SegmentSwapRace(f"expected to move {len(entries)} rows from segment {old_segment_id}, moved {updated_count}")
     mark_segment_obsolete(conn, old_segment_id)
     return new_seg_id
 
@@ -181,6 +190,21 @@ def swap_segment_pointers(
 def fetch_obsolete_segments(conn: psycopg.Connection) -> list[tuple[int, str]]:
     rows = conn.execute("SELECT id, object_key FROM segments WHERE state = 'obsolete' ORDER BY id").fetchall()
     return [(int(seg_id), obj_key) for seg_id, obj_key in rows]
+
+
+def fetch_obsolete_objects(conn: psycopg.Connection, erasure_id: int | None = None) -> list[tuple[int, str]]:
+    if erasure_id is not None:
+        rows = conn.execute(
+            "SELECT id, object_key FROM obsolete_objects WHERE erasure_id = %s ORDER BY id",
+            (erasure_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute("SELECT id, object_key FROM obsolete_objects ORDER BY id").fetchall()
+    return [(int(oid), key) for oid, key in rows]
+
+
+def delete_obsolete_object(conn: psycopg.Connection, obj_id: int) -> None:
+    conn.execute("DELETE FROM obsolete_objects WHERE id = %s", (obj_id,))
 
 
 def fetch_pending_erasure_ids(conn: psycopg.Connection, erasure_id: int | None) -> list[int]:
@@ -193,6 +217,35 @@ def fetch_pending_erasure_ids(conn: psycopg.Connection, erasure_id: int | None) 
         rows = conn.execute(
             "SELECT id FROM erasures WHERE physical_state IN ('pending', 'running') ORDER BY id"
         ).fetchall()
+    return [int(r[0]) for r in rows]
+
+
+def fetch_retryable_pending_erasure_ids(
+    conn: psycopg.Connection,
+    *,
+    failed_backoff_seconds: float = 60.0,
+) -> list[int]:
+    """Return pending erasures without an active job or a recently failed job."""
+    rows = conn.execute(
+        """
+        SELECT e.id
+        FROM erasures e
+        WHERE e.physical_state IN ('pending', 'running')
+          AND NOT EXISTS (
+              SELECT 1 FROM jobs j
+              WHERE j.dedup_key = 'erasure:' || e.id::TEXT
+                AND j.state IN ('queued', 'running')
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM jobs j
+              WHERE j.dedup_key = 'erasure:' || e.id::TEXT
+                AND j.state = 'failed'
+                AND j.updated_at > now() - (%s * interval '1 second')
+          )
+        ORDER BY e.id
+        """,
+        (float(failed_backoff_seconds),),
+    ).fetchall()
     return [int(r[0]) for r in rows]
 
 
@@ -262,7 +315,7 @@ def fetch_pending_repack_tasks(conn: psycopg.Connection, erasure_id: int) -> lis
         """
         SELECT id, table_name
         FROM pg_repack_tasks
-        WHERE erasure_id = %s AND state = 'pending'
+        WHERE erasure_id = %s AND state IN ('pending', 'failed')
         ORDER BY id
         """,
         (erasure_id,),
@@ -292,7 +345,7 @@ def mark_repack_task_done(conn: psycopg.Connection, task_id: int, method: str) -
     )
 
 
-def count_remaining_tasks(conn: psycopg.Connection, erasure_id: int) -> tuple[int, int, int]:
+def count_remaining_tasks(conn: psycopg.Connection, erasure_id: int) -> tuple[int, int, int, int]:
     seg = int(
         conn.execute(
             "SELECT count(*) FROM erasure_segment_tasks WHERE erasure_id = %s AND state = 'pending'",
@@ -307,11 +360,17 @@ def count_remaining_tasks(conn: psycopg.Connection, erasure_id: int) -> tuple[in
     )
     rep = int(
         conn.execute(
-            "SELECT count(*) FROM pg_repack_tasks WHERE erasure_id = %s AND state = 'pending'",
+            "SELECT count(*) FROM pg_repack_tasks WHERE erasure_id = %s AND state IN ('pending', 'failed')",
             (erasure_id,),
         ).fetchone()[0]
     )
-    return seg, snap, rep
+    obs = int(
+        conn.execute(
+            "SELECT count(*) FROM obsolete_objects WHERE erasure_id = %s",
+            (erasure_id,),
+        ).fetchone()[0]
+    )
+    return seg, snap, rep, obs
 
 
 def resolve_physical_relations(vac_conn: psycopg.Connection, table_name: str) -> list[str]:
@@ -344,6 +403,11 @@ def vacuum_table(vac_conn: psycopg.Connection, table_name: str) -> None:
     vac_conn.execute(f'VACUUM (ANALYZE) "{table_name}"', prepare=False)
 
 
+def check_pg_repack_extension(conn: psycopg.Connection) -> bool:
+    """Return whether the pg_repack extension is installed in the current database."""
+    return conn.execute("SELECT 1 FROM pg_extension WHERE extname = 'pg_repack'").fetchone() is not None
+
+
 def run_default_repack(
     vac_conn: psycopg.Connection,
     table_name: str,
@@ -355,11 +419,11 @@ def run_default_repack(
     if not relations:
         return "vacuum_only_no_relations"
 
-    has_ext = vac_conn.execute("SELECT 1 FROM pg_extension WHERE extname = 'pg_repack'").fetchone()
+    has_ext = check_pg_repack_extension(vac_conn)
     repack_bin = shutil.which("pg_repack")
     repack_failed = False
     remaining_relations = list(relations)
-    if has_ext is not None and repack_bin is not None:
+    if has_ext and repack_bin is not None:
         env = dict(os.environ)
         if vac_conn.info.password:
             env["PGPASSWORD"] = vac_conn.info.password

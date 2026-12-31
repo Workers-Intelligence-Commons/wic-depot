@@ -209,8 +209,8 @@ paths:
       operationId: getContent
       summary: The content of one text
       description: |
-        A plain text's characters, or an item's JSON. The depot sends it as it reads it, so a text of any length
-        never sits whole in memory. `piece` and the span `start`, `end` cannot be given together.
+        A plain text's characters, or an item's JSON, returned as a complete UTF-8 response (compressed with
+        zstd when accepted). `piece` and the span `start`, `end` cannot be given together.
       parameters:
         - name: piece
           in: query
@@ -632,7 +632,7 @@ components:
         authors: {type: [array, "null"], items: {type: string}}
         address: {type: [string, "null"]}
         licenses: {type: array, items: {type: string}}
-        tags: {type: array, items: {type: string}, description: The text's tags now}
+        tags: {type: array, items: {type: string}, description: The text's tags at the requested revision}
         notice: {type: [string, "null"], description: The id of its notice}
         scores: {description: "The scores it was given, each with the content version it was made from"}
     License:

@@ -11,7 +11,7 @@ from ..domain.errors import UpstreamUnreachable
 class HttpFollowTransport:
     """Stdlib HTTP client targeting an upstream depot's /v1/follow/* routes."""
 
-    def __init__(self, base_url: str, *, timeout: float = 60.0, max_response_bytes: int = 64 << 20):
+    def __init__(self, base_url: str, *, timeout: float = 60.0, max_response_bytes: int = 128 << 20):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.max_response_bytes = max_response_bytes
