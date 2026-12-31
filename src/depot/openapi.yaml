@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: wic-depot
-  version: 0.1.0
+  version: 0.2.0
   license: {name: AGPL-3.0-or-later, identifier: AGPL-3.0-or-later}
   description: |
     What other services ask of a depot: its snapshots, the texts they hold and the erasures carried out.
@@ -51,7 +51,7 @@ paths:
             Service-Version:
               description: The version of the service that answers, `info.version` of its own description
               required: true
-              schema: {type: string, examples: [0.1.0]}
+              schema: {type: string, examples: [0.2.0]}
         default: {$ref: "#/components/responses/Problem"}
   /v1/about:
     get:
