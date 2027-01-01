@@ -38,6 +38,7 @@ tags:
   - {name: snapshots, description: Snapshots and what they hold}
   - {name: texts, description: The content and the credits of texts}
   - {name: erasures, description: Erasures carried out}
+  - {name: follow, description: What another depot reads to follow this one}
 paths:
   /v1/health:
     get:
@@ -383,6 +384,8 @@ paths:
         default: {$ref: "#/components/responses/Problem"}
   /v1/follow/head:
     get:
+      tags: [follow]
+      operationId: getFollowHead
       summary: Read-only head of the commit-ordered follow stream
       description: Returns the depot name, follow format version, highest sealed commit_seq, and latest change id without mutating state.
       responses:
@@ -401,6 +404,8 @@ paths:
         default: {$ref: "#/components/responses/Problem"}
   /v1/follow/changes:
     post:
+      tags: [follow]
+      operationId: readFollowChanges
       summary: Read sealed changes strictly after since_seq in commit_seq order
       description: Returns post-erasure state only. Never includes account_links, sessions, or OTP challenges.
       requestBody:
@@ -437,6 +442,8 @@ paths:
         default: {$ref: "#/components/responses/Problem"}
   /v1/follow/parts:
     post:
+      tags: [follow]
+      operationId: readFollowParts
       summary: Fetch raw content parts by (text_id, sha256_hex)
       requestBody:
         required: true
