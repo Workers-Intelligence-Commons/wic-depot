@@ -1,6 +1,6 @@
 [project]
 name = "wic-depot"
-version = "0.2.0"
+version = "0.2.1"
 description = "The depot: texts, items, decisions, erasures and snapshots on PostgreSQL and immutable segments, served with FastAPI and Granian"
 readme = "README.md"
 license = "AGPL-3.0-or-later"

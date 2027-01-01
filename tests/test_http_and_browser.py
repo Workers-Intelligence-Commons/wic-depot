@@ -2,13 +2,11 @@
 
 import json
 import socket
-import threading
 import time
-from compression import zstd
+from importlib.metadata import version
 from pathlib import Path
 
 import httpx
-import pytest
 import yaml
 
 from depot.services.email_otp import EmailOtpAuthProvider
@@ -114,7 +112,7 @@ def test_v1_openapi_conformance_dos_limits_and_auth_privacy(pg_dsn, pg_pool, seg
         # 1. Health & Service-Version header.
         r = client.get("/v1/health")
         assert r.status_code == 204
-        assert r.headers.get("Service-Version") == spec["info"]["version"]
+        assert r.headers.get("Service-Version") == version("wic-depot")
 
         # 2. DoS checks: Host allowlist (421 misdirected, including userinfo bypass), body too large (413 too_large),
         # deeply nested JSON (413 instead of RecursionError 500), non-JSON Content-Type (415), revision ge=1 (400).

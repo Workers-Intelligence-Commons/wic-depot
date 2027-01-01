@@ -21,6 +21,8 @@ uv run --extra migrate --group browser pytest -v
 
 CI runs this test suite and builds `Dockerfile` on every push and pull request.
 
-The version is written once, in `pyproject.toml`; `openapi.yaml` repeats it,
-and a test holds it to that. A change to the routes that a caller of the
-present description would not survive raises the second number, below 1.0.
+The service's version is in `pyproject.toml`. `info.version` in `openapi.yaml`
+is the version of the routes, and moves only with them: raise its second
+number when you add to `/v1/`. Put a change that a caller of `/v1/` would not
+survive under `/v2/`. CI compares `openapi.yaml` with the one of the last tag,
+and fails when `/v1/` lost something its callers may use.
