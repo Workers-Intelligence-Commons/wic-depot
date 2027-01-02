@@ -72,7 +72,7 @@ class EmailOtpAuthProvider:
             if recent_count >= MAX_CODES_PER_WINDOW:
                 raise TooManyAttempts("too many verification codes requested; wait before retrying")
             challenge_id = accounts_repo.insert_otp_challenge(
-                conn, email_digest, code_digest, normalized, expires_at
+                conn, email_digest, code_digest, "", expires_at
             )
 
         self._deliver(normalized, code)
@@ -89,7 +89,7 @@ class EmailOtpAuthProvider:
             row = accounts_repo.fetch_latest_otp_challenge_for_update(conn, email_digest)
             if row is None:
                 raise ChallengeExpired("no verification code was requested for this email")
-            challenge_id, expected_hash, contact, attempts, expires_at, consumed_at = row
+            challenge_id, expected_hash, _contact, attempts, expires_at, consumed_at = row
             if consumed_at is not None or expires_at <= datetime.now(UTC):
                 raise ChallengeExpired("verification code has expired or was already used")
             if attempts >= self.max_attempts:
@@ -113,7 +113,7 @@ class EmailOtpAuthProvider:
         if error is not None:
             raise error
 
-        return VerifiedIdentity(provider=self.name, subject=normalized, contact=contact)
+        return VerifiedIdentity(provider=self.name, subject=normalized, contact=normalized)
 
     def _deliver(self, email: str, code: str) -> None:
         if self.sink is not None:

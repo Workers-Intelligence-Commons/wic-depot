@@ -7,7 +7,7 @@ The server compresses responses of at least 256 bytes with `zstd` when `Accept-E
 ## Depot and health
 
 - `GET /v1/health` returns `204` with the service's version in the `Service-Version` header.
-- `GET /v1/about` returns `name`, `maintainer`, `takedown_contact`, `upstream`, `format` (`2`), `revision`, and `change`.
+- `GET /v1/about` returns `name`, `maintainer`, `takedown_contact`, `upstream`, `format` (`2`), `revision`, `change`, and `public_key`, the Ed25519 key in hexadecimal that checks the signature of each decision the depot made.
 
 ## Snapshots
 

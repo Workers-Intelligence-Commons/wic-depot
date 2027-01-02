@@ -317,11 +317,15 @@ def upsert_decision_and_targets(
     d_num = int(dec["decision_num"])
     d_row = cur.execute(
         """
-        INSERT INTO decisions (owner_id, decision_num, change_id, account_id, status, made_at, reason)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        INSERT INTO decisions (owner_id, decision_num, change_id, account_id, status, made_at, reason,
+                               signed_account, signed_by, signature)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (owner_id, decision_num) DO UPDATE SET
             status = EXCLUDED.status,
-            reason = EXCLUDED.reason
+            reason = EXCLUDED.reason,
+            signed_account = EXCLUDED.signed_account,
+            signed_by = EXCLUDED.signed_by,
+            signature = EXCLUDED.signature
         RETURNING id
         """,
         (
@@ -332,6 +336,9 @@ def upsert_decision_and_targets(
             int(dec["status"]),
             dec["made_at"],
             dec["reason"],
+            dec.get("signed_account"),
+            dec.get("signed_by"),
+            None if dec.get("signature") is None else bytes.fromhex(dec["signature"]),
         ),
     ).fetchone()
     d_pk = int(d_row[0])

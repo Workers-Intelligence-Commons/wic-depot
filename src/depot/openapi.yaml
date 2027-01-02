@@ -597,7 +597,7 @@ components:
     TextId: {type: string, description: "The name of the depot that numbers the text, a hyphen and its number", examples: [gutenberg-12]}
     About:
       type: object
-      required: [name, maintainer, takedown_contact, upstream, format, revision, change]
+      required: [name, maintainer, takedown_contact, upstream, format, revision, change, public_key]
       properties:
         name: {type: string, description: What the ids of its texts begin with}
         maintainer: {type: string}
@@ -606,6 +606,11 @@ components:
         format: {type: integer}
         revision: {type: integer}
         change: {type: integer}
+        public_key:
+          type: string
+          description: >-
+            The Ed25519 public key, in hexadecimal, that checks the signature of each decision this depot made, in
+            any copy of its database: `depot decisions verify --public-key KEY`
     Snapshot:
       type: object
       required: [id, owner, name, change, at_change, made_at, origin, note, texts, characters, bytes, digest, summary]

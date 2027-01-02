@@ -5,17 +5,19 @@ import json
 import sys
 
 from depot.domain.errors import DepotError
+from depot.domain.keys import DepotKeys
 from depot.services.accounts import lookup_account_contacts, lookup_decision_contacts_by_id
 from depot.services.admin import initialize_depot, migrate_database, prune_history_partitions
 from depot.services.follow_sync import pull_from_upstream
 from depot.services.jobs import list_jobs, request_cancel
+from depot.services.signatures import verify_decisions
 from depot.services.snapshot_freeze import freeze_snapshot
 from depot.services.snapshot_sizes import build_sizes_cache
 from depot.services.snapshots import create_snapshot, list_snapshots
 
 from .. import telemetry
 from ..config import ServiceConfig, build_segment_store
-from ..runtime import DepotRuntime, build_follow_transport, open_db_pool
+from ..runtime import DepotRuntime, build_follow_transport, open_db_pool, open_db_pool_at
 from ..worker import run_worker_forever
 
 
@@ -70,7 +72,7 @@ def cmd_migrate(_args) -> int:
     pool = _db_pool(cfg)
     try:
         with pool.connection() as conn:
-            applied = migrate_database(conn)
+            applied = migrate_database(conn, keys=DepotKeys(cfg.identity_secret))
     finally:
         pool.close()
     print(json.dumps({"applied": applied}))
@@ -106,7 +108,7 @@ def cmd_worker(args) -> int:
     try:
         if cfg.auto_migrate:
             with rt.pool.connection() as conn:
-                migrate_database(conn)
+                migrate_database(conn, keys=DepotKeys(cfg.identity_secret))
         rt.check_pg_repack(require_cli=True)
         run_worker_forever(rt, poll_seconds=args.poll)
     finally:
@@ -120,7 +122,7 @@ def cmd_account_contact(args) -> int:
     pool = _db_pool(cfg)
     try:
         with pool.connection() as conn:
-            contacts = lookup_account_contacts(conn, args.account_id, by=args.by)
+            contacts = lookup_account_contacts(conn, args.account_id, by=args.by, keys=DepotKeys(cfg.identity_secret))
     finally:
         pool.close()
     print(json.dumps({"account_id": int(args.account_id), "contacts": contacts}, indent=2))
@@ -132,11 +134,28 @@ def cmd_decision_contact(args) -> int:
     pool = _db_pool(cfg)
     try:
         with pool.connection() as conn:
-            info = lookup_decision_contacts_by_id(conn, args.decision_id, by=args.by)
+            info = lookup_decision_contacts_by_id(conn, args.decision_id, by=args.by, keys=DepotKeys(cfg.identity_secret))
     finally:
         pool.close()
     print(json.dumps(info, indent=2))
     return 0
+
+
+def cmd_decisions_verify(args) -> int:
+    """Check a copy of a depot with a public key alone: no DEPOT_IDENTITY_SECRET is needed."""
+    import os
+
+    dsn = os.environ.get("DEPOT_POSTGRES_DSN")
+    if not dsn:
+        raise DepotError("DEPOT_POSTGRES_DSN must name the database to check")
+    pool = open_db_pool_at(dsn)
+    try:
+        with pool.connection() as conn:
+            report = verify_decisions(conn, args.public_key)
+    finally:
+        pool.close()
+    print(json.dumps(report, indent=2))
+    return 1 if report["failed"] else 0
 
 
 def cmd_jobs_list(args) -> int:
@@ -272,6 +291,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_dec_c.add_argument("decision_id")
     p_dec_c.add_argument("--by", type=int, required=True, metavar="ACCOUNT_ID", help="your own account id, recorded as responsible")
     p_dec_c.set_defaults(func=cmd_decision_contact)
+
+    p_decs = sub.add_parser("decisions", help="check the signatures of the decisions of a depot, or of a copy of one")
+    decs_sub = p_decs.add_subparsers(dest="action", required=True)
+    p_decs_v = decs_sub.add_parser("verify", help="check every decision against a public key, as /v1/about gives it")
+    p_decs_v.add_argument("--public-key", required=True, metavar="HEX")
+    p_decs_v.set_defaults(func=cmd_decisions_verify)
 
     p_jobs = sub.add_parser("jobs", help="inspect or cancel durable background jobs")
     jobs_sub = p_jobs.add_subparsers(dest="action", required=True)

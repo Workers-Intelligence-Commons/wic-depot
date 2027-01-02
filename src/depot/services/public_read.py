@@ -46,8 +46,8 @@ def format_snapshot(snap: dict) -> dict:
     }
 
 
-def get_public_about(conn: psycopg.Connection) -> dict:
-    """Return /v1/about payload with latest change id."""
+def get_public_about(conn: psycopg.Connection, public_key: bytes) -> dict:
+    """Return /v1/about payload with latest change id, and the public key that checks this depot's decisions."""
     info = get_about(conn)
     latest_change = changes_repo.latest_change_id(conn)
     return {
@@ -58,6 +58,7 @@ def get_public_about(conn: psycopg.Connection) -> dict:
         "format": 2,
         "revision": 1,
         "change": latest_change,
+        "public_key": public_key.hex(),
     }
 
 

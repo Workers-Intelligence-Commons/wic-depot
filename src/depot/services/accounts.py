@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 import psycopg
 
 from ..domain.errors import NotFound
+from ..domain.keys import DepotKeys
 from ..ports.auth_provider import LinkConflict, Unauthenticated, VerifiedIdentity, subject_hash, token_hash
 from ..repositories import accounts as repo
 from ..repositories.lookups import owner_name_by_id, parse_entity_id
@@ -20,6 +21,7 @@ class AccountService:
         if not identity_secret:
             raise ValueError("DEPOT_IDENTITY_SECRET must be non-empty")
         self.identity_secret = bytes(identity_secret)
+        self.keys = DepotKeys(self.identity_secret)
         self.session_ttl = session_ttl
 
     def resolve_or_create_account(
@@ -39,7 +41,7 @@ class AccountService:
                     raise LinkConflict(
                         f"login method {identity.provider!r} is already linked to another account"
                     )
-                repo.touch_account_link(conn, identity.provider, sub_hash, identity.contact)
+                repo.touch_account_link(conn, identity.provider, sub_hash, self.keys.seal(identity.contact))
                 return existing_account_id
 
             if link_to_account_id is not None:
@@ -49,7 +51,7 @@ class AccountService:
             else:
                 account_id = repo.insert_account(conn)
 
-            repo.insert_account_link(conn, account_id, identity.provider, sub_hash, identity.contact)
+            repo.insert_account_link(conn, account_id, identity.provider, sub_hash, self.keys.seal(identity.contact))
             return account_id
 
     def create_session(self, conn: psycopg.Connection, account_id: int) -> str:
@@ -91,7 +93,7 @@ def linked_providers(conn: psycopg.Connection, account_id: int) -> list[str]:
     return repo.fetch_linked_provider_names(conn, account_id)
 
 
-def lookup_account_contacts(conn: psycopg.Connection, account_id: int, *, by: int) -> list[dict]:
+def lookup_account_contacts(conn: psycopg.Connection, account_id: int, *, by: int, keys: DepotKeys) -> list[dict]:
     """CLI-only admin lookup of an account's private contacts, recorded under the operator's account `by`."""
     for wanted in (by, account_id):
         if not repo.account_exists(conn, wanted):
@@ -100,12 +102,14 @@ def lookup_account_contacts(conn: psycopg.Connection, account_id: int, *, by: in
         repo.insert_contact_lookup(conn, by, account_id)
         rows = repo.fetch_account_contacts(conn, account_id)
     return [
-        {"provider": provider, "contact": contact, "verified_at": verified_at.isoformat()}
+        {"provider": provider, "contact": keys.open(contact), "verified_at": verified_at.isoformat()}
         for provider, contact, verified_at in rows
     ]
 
 
-def lookup_decision_contacts(conn: psycopg.Connection, owner_name: str, decision_num: int, *, by: int) -> dict:
+def lookup_decision_contacts(
+    conn: psycopg.Connection, owner_name: str, decision_num: int, *, by: int, keys: DepotKeys
+) -> dict:
     """CLI-only admin lookup returning verified contacts behind a decision."""
     row = repo.fetch_decision_for_contact(conn, owner_name, decision_num)
     if row is None:
@@ -117,15 +121,15 @@ def lookup_decision_contacts(conn: psycopg.Connection, owner_name: str, decision
         "status": int(row[2]),
         "made_at": row[3].isoformat(),
         "reason": row[4],
-        "contacts": lookup_account_contacts(conn, account_id, by=by),
+        "contacts": lookup_account_contacts(conn, account_id, by=by, keys=keys),
     }
 
 
-def lookup_decision_contacts_by_id(conn: psycopg.Connection, decision_id: str, *, by: int) -> dict:
+def lookup_decision_contacts_by_id(conn: psycopg.Connection, decision_id: str, *, by: int, keys: DepotKeys) -> dict:
     """CLI-only admin lookup accepting a formatted decision id like 'depot-1'."""
     owner_id, dec_num = parse_entity_id(conn, decision_id)
     try:
         owner_name = owner_name_by_id(conn, owner_id)
     except NotFound as err:
         raise LookupError(str(err)) from err
-    return lookup_decision_contacts(conn, owner_name, dec_num, by=by)
+    return lookup_decision_contacts(conn, owner_name, dec_num, by=by, keys=keys)

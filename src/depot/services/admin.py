@@ -4,10 +4,13 @@ from pathlib import Path
 
 import psycopg
 
+from ..domain.keys import DepotKeys
 from ..repositories import snapshots as snapshots_repo
 from ..repositories.counts import read_counts
 from ..repositories.database import apply_migrations
+from ..domain.errors import NotFound
 from ..repositories.lookups import add_license, get_about, init_depot, list_licenses
+from .signatures import seal_contacts, sign_decisions
 
 
 def initialize_depot(
@@ -50,9 +53,20 @@ def prune_history_partitions(
     )
 
 
-def migrate_database(conn: psycopg.Connection, migrations_dir: Path | None = None) -> list[str]:
-    """Apply pending SQL migrations and return their filenames."""
-    return apply_migrations(conn, migrations_dir)
+def migrate_database(
+    conn: psycopg.Connection, migrations_dir: Path | None = None, *, keys: DepotKeys | None = None
+) -> list[str]:
+    """Apply pending SQL migrations and return their filenames. With keys, also seal the contacts stored before
+    contacts were sealed, and sign this depot's decisions made before decisions were signed."""
+    applied = apply_migrations(conn, migrations_dir)
+    if keys is not None:
+        with conn.transaction():
+            seal_contacts(conn, keys)
+            try:
+                sign_decisions(conn, keys)
+            except NotFound:  # no depot yet, so no decision
+                pass
+    return applied
 
 
 def get_counts(conn: psycopg.Connection, *, include_pending: bool = True) -> dict:

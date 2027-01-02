@@ -18,6 +18,11 @@ def open_db_pool(config: ServiceConfig, *, min_size: int = 1, max_size: int = 4)
     return DatabasePool(config.postgres_dsn, min_size=min_size, max_size=max_size)
 
 
+def open_db_pool_at(dsn: str) -> DatabasePool:
+    """A one-connection pool on a database named by its DSN alone, for commands that need no other setting."""
+    return DatabasePool(dsn, min_size=1, max_size=1)
+
+
 def build_follow_transport(upstream_url: str) -> FollowTransport:
     """Construct the HTTP adapter targeting an upstream depot's /v1/follow/* endpoints."""
     return HttpFollowTransport(upstream_url)
@@ -71,6 +76,7 @@ class DepotRuntime:
         self.dict_store = ZstdDictStore(self.store)
         self.reader = ContentReader(self.store, self.dict_store)
         self.accounts = AccountService(config.identity_secret)
+        self.keys = self.accounts.keys
         self.oidc: OidcProvider | None = (
             oidc_provider
             if oidc_provider is not None

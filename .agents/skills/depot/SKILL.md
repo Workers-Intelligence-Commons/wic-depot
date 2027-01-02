@@ -17,8 +17,8 @@ Every piece of content in the depot, text or not, carries:
 
 The person responsible is always a human, never a model. Authenticated
 changes record an opaque `account_id`; personal contact details live only in
-private `account_links` records and are never returned over HTTP or copied
-into public content rows. Looking up who to contact for an account stays a
+private `account_links` records, sealed, and are never returned over HTTP or
+copied into public content rows. Looking up who to contact for an account stays a
 CLI-only operator command. When you make a change for the user, ask before
 using any identity or account information that becomes visible.
 

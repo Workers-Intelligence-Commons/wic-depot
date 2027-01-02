@@ -397,6 +397,7 @@ def test_commit_ordered_http_follow_mvcc_and_privacy(pg_admin_dsn, pg_pool, tmp_
 
                     # Follower received surviving text & mapped upstream account without colliding with local account 1!
                     assert show_text(fconn, fl_reader, t_keep)["text"] == "Surviving public text."
+                    from depot.domain.keys import DepotKeys
                     from depot.services.accounts import lookup_account_contacts
 
                     up_dec_acct = fconn.execute(
@@ -408,7 +409,7 @@ def test_commit_ordered_http_follow_mvcc_and_privacy(pg_admin_dsn, pg_pool, tmp_
                         """
                     ).fetchone()[0]
                     assert int(up_dec_acct) != _fl_acct
-                    assert lookup_account_contacts(fconn, int(up_dec_acct), by=_fl_acct) == []
+                    assert lookup_account_contacts(fconn, int(up_dec_acct), by=_fl_acct, keys=DepotKeys(b"any")) == []
                     assert fconn.execute(
                         "SELECT count(*) FROM account_links WHERE contact = 'upstream@example.test'"
                     ).fetchone()[0] == 0

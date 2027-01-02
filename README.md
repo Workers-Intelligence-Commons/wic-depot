@@ -8,7 +8,7 @@ A v2 depot stores metadata in PostgreSQL 19 and content in immutable object segm
 
 Writing to the depot requires a verified session cookie issued through OpenID Connect (SSO) or an 8-digit email one-time code. People can link more than one login method to one account.
 
-Public tables, HTTP responses, snapshots, exports, and `follow` feeds expose only an opaque numeric `account_id`. Verified contacts live only in the instance-local private table `account_links`, and no HTTP route exposes that table. Operators look up who made a decision only from the command line. These commands perform that lookup:
+Public tables, HTTP responses, snapshots, exports, and `follow` feeds expose only an opaque numeric `account_id`. Verified contacts live only in the instance-local private table `account_links`, sealed with a key drawn from `DEPOT_IDENTITY_SECRET`, and no HTTP route exposes that table. Operators look up who made a decision only from the command line. These commands perform that lookup:
 
 ```sh
 depot account contact <account_id> --by <your_account_id>
@@ -77,7 +77,7 @@ The web interface uses `/api/` for session login, structured search, content wri
 | Variable | Purpose |
 | --- | --- |
 | `DEPOT_POSTGRES_DSN` | PostgreSQL 19 connection URI |
-| `DEPOT_IDENTITY_SECRET` | HMAC secret for hashing private `account_links.subject_hash` values |
+| `DEPOT_IDENTITY_SECRET` | Secret that hashes sign-in subjects, seals contacts, and signs decisions. A depot with another secret finds no account by its sign-in, reads no contact, and signs with another key |
 | `DEPOT_SEGMENT_BACKEND` | `s3` (default in Compose) or `local` |
 | `DEPOT_SEGMENTS_DIR` | Local directory when `DEPOT_SEGMENT_BACKEND=local` |
 | `DEPOT_S3_ENDPOINT`, `DEPOT_S3_BUCKET`, `DEPOT_S3_ACCESS_KEY`, `DEPOT_S3_SECRET_KEY`, `DEPOT_S3_REGION`, `DEPOT_S3_PREFIX` | S3-compatible bucket settings (versioning must stay disabled) |
@@ -95,6 +95,14 @@ The web interface uses `/api/` for session login, structured search, content wri
 ## Backups
 
 `wic-depot` does not include backup or restore commands. Operators back up PostgreSQL and the segment store with external tools. The depot writes new immutable objects before PostgreSQL commits pointers to them, and it deletes obsolete objects only after PostgreSQL commits the swap.
+
+A copy of the database can be published. It holds no readable contact, since only `DEPOT_IDENTITY_SECRET` opens them. Leave out the `sessions` table: a session of the copy would let its cookie in. Anyone checks the decisions of a copy against the public key that `/v1/about` gives, with no other setting:
+
+```sh
+DEPOT_POSTGRES_DSN=postgresql://... depot decisions verify --public-key KEY
+```
+
+The command lists each decision that its signature no longer matches, and exits with 1 when there is one. A signature covers a decision's depot, number, account, status, time and reason, not the texts it reached, since an admitted erasure removes some of them.
 
 ## Documents
 

@@ -92,7 +92,7 @@ def build_v1_router(runtime: DepotRuntime) -> APIRouter:
     @router.get("/about")
     def about(request: Request):
         with runtime.pool.connection() as conn:
-            body = pub.get_public_about(conn)
+            body = pub.get_public_about(conn, runtime.keys.public_key)
         return maybe_zstd_response(request, json.dumps(body).encode("utf-8"), "application/json")
 
     @router.get("/snapshots")

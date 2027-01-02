@@ -42,7 +42,8 @@ def fetch_reference_lookups(
 def fetch_decisions_for_changes(conn: psycopg.Connection, change_ids: Sequence[int]) -> list[tuple]:
     return conn.execute(
         """
-        SELECT id, owner_id, decision_num, change_id, account_id, status, made_at, reason
+        SELECT id, owner_id, decision_num, change_id, account_id, status, made_at, reason,
+               signed_account, signed_by, signature
         FROM decisions
         WHERE change_id = ANY(%s)
         ORDER BY id

@@ -96,7 +96,7 @@ def feed_changes(
         )
 
     decisions_out = []
-    for did, oid, dnum, chg_id, acct_id, status_code, made_at, reason in dec_rows:
+    for did, oid, dnum, chg_id, acct_id, status_code, made_at, reason, s_account, s_key, s_bytes in dec_rows:
         referenced_account_ids.add(int(acct_id))
         decisions_out.append(
             {
@@ -107,6 +107,9 @@ def feed_changes(
                 "status": int(status_code),
                 "made_at": made_at.isoformat(),
                 "reason": reason,
+                "signed_account": s_account,
+                "signed_by": s_key,
+                "signature": None if s_bytes is None else bytes(s_bytes).hex(),
                 "targets": dec_targets_by_id.get(int(did), []),
             }
         )

@@ -9,8 +9,9 @@ def record_change(cur: psycopg.Cursor, kind: str) -> int:
     return int(row[0])
 
 
-def advance_commit_seq(conn: psycopg.Connection) -> int:
-    """Assign consecutive commit_seq numbers to committed changes below pg_snapshot_xmin()."""
+def advance_commit_seq(conn: psycopg.Connection, before=None) -> int:
+    """Assign consecutive commit_seq numbers to committed changes below pg_snapshot_xmin().
+    before(conn, change_ids): called in the same transaction, before they are sealed."""
     with conn.transaction():
         row = conn.execute("SELECT last_seq FROM commit_seq_state WHERE id = 1 FOR UPDATE").fetchone()
         last_seq = int(row[0])
@@ -26,6 +27,8 @@ def advance_commit_seq(conn: psycopg.Connection) -> int:
         ).fetchall()
         if not pending:
             return 0
+        if before is not None:
+            before(conn, [int(change_id) for (change_id,) in pending])
         updates = [(last_seq + index, int(change_id)) for index, (change_id,) in enumerate(pending, start=1)]
         with conn.cursor() as cur:
             cur.executemany("UPDATE changes SET commit_seq = %s WHERE id = %s", updates)

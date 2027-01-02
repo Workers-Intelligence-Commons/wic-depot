@@ -230,7 +230,7 @@ def test_oidc_email_otp_linking_sessions_and_privacy(pg_pool: DatabasePool, loca
         email_otp.send_code(conn, "bob@example.org")
         with conn.transaction():
             conn.execute(
-                "UPDATE email_otp_challenges SET expires_at = %s WHERE contact = 'bob@example.org' AND consumed_at IS NULL",
+                "UPDATE email_otp_challenges SET expires_at = %s WHERE consumed_at IS NULL",
                 (datetime.now(UTC) - timedelta(minutes=1),),
             )
         with pytest.raises(ChallengeExpired):
@@ -253,7 +253,7 @@ def test_oidc_email_otp_linking_sessions_and_privacy(pg_pool: DatabasePool, loca
         # 4. Public account exposes ZERO personal data; CLI lookup returns all verified contacts.
         pub = public_account(conn, alice_id)
         assert set(pub.keys()) == {"id", "created_at"}
-        contacts = lookup_account_contacts(conn, alice_id, by=bob_id)
+        contacts = lookup_account_contacts(conn, alice_id, by=bob_id, keys=accounts.keys)
         assert {c["provider"] for c in contacts} == {"oidc", "email"}
         assert {c["contact"] for c in contacts} == {"alice@example.org", "alice.personal@example.org"}
 
@@ -365,7 +365,7 @@ def test_catalog_lifecycle_privacy_and_structured_search(pg_pool: DatabasePool, 
         # CLI contact lookup resolves the account behind the decision.
         dec_id = shown["decisions"][0]["id"]
         dec_num = int(dec_id.rsplit("-", 1)[1])
-        contact_info = lookup_decision_contacts(conn, "wpt", dec_num, by=acct_id)
+        contact_info = lookup_decision_contacts(conn, "wpt", dec_num, by=acct_id, keys=accounts.keys)
         assert contact_info["contacts"][0]["contact"] == "reviewer@example.org"
 
         # Admitting Proprietary license is refused.

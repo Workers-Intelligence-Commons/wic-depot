@@ -11,6 +11,7 @@ from depot import telemetry
 from depot.domain.lines import ERROR
 from depot.repositories.backlog import measure_backlog
 from depot.repositories.changes import advance_commit_seq
+from depot.services.signatures import sign_decisions
 from depot.repositories.counts import flush_count_deltas
 from depot.repositories.database import (
     MAINTENANCE_LOCK_KEY,
@@ -53,7 +54,7 @@ def run_maintenance_tick(
         if not try_advisory_lock(conn, MAINTENANCE_LOCK_KEY):
             return {"skipped": True}
         try:
-            sealed = advance_commit_seq(conn)
+            sealed = advance_commit_seq(conn, before=lambda c, changes: sign_decisions(c, runtime.keys, changes))
             telemetry.backlog_measured(measure_backlog(conn))
             deltas_flushed = flush_count_deltas(conn)
             otp_purged = purge_expired_otp_challenges(conn)

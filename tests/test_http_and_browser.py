@@ -669,7 +669,7 @@ def test_licenses_snapshots_and_contact_lookups_name_the_responsible_account(
     assert operator != contributor
 
     monkeypatch.setenv("DEPOT_POSTGRES_DSN", pg_dsn)
-    monkeypatch.setenv("DEPOT_IDENTITY_SECRET", "cli-test-secret")
+    monkeypatch.setenv("DEPOT_IDENTITY_SECRET", "v2-http-test-secret-32-bytes-ok!")  # the depot's, which opens contacts
     capsys.readouterr()
 
     for command in (
