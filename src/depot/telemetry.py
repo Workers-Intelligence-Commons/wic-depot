@@ -35,7 +35,7 @@ from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
-from opentelemetry.trace import Span, SpanKind, StatusCode
+from opentelemetry.trace import NonRecordingSpan, Span, SpanContext, SpanKind, StatusCode, TraceFlags
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from .domain.lines import ERROR, INFO, WARNING, say
@@ -280,6 +280,15 @@ def trace_context() -> str | None:
 def continued(traceparent: str | None) -> Context:
     """The context that continues a trace, or an empty one that starts a new trace."""
     return _propagator.extract({"traceparent": traceparent} if traceparent else {}, context=Context())
+
+
+def called_from(traceparent: str | None) -> Context:
+    """The context that continues a caller's trace, recorded even when the caller asks that it is not."""
+    caller = trace.get_current_span(continued(traceparent)).get_span_context()
+    if not caller.is_valid:
+        return Context()
+    recorded = SpanContext(caller.trace_id, caller.span_id, is_remote=True, trace_flags=TraceFlags(TraceFlags.SAMPLED))
+    return trace.set_span_in_context(NonRecordingSpan(recorded), Context())
 
 
 # ---- Metrics ----

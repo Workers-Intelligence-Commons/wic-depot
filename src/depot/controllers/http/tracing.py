@@ -9,9 +9,12 @@ METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 UNTRACED_PATHS = frozenset({"/v1/health"})
 
 
-class TraceRequests:
-    """A caller's own trace headers are ignored: anyone may call, and could use them to hide a request."""
+def _traceparent(scope) -> str | None:
+    given = [value for name, value in scope["headers"] if name == b"traceparent"]
+    return given[0].decode("latin-1") if len(given) == 1 else None
 
+
+class TraceRequests:
     def __init__(self, app):
         self.app = app
 
@@ -29,7 +32,10 @@ class TraceRequests:
             await send(message)
 
         with telemetry.span(
-            method, {"http.request.method": method}, kind=SpanKind.SERVER, parent=telemetry.continued(None)
+            method,
+            {"http.request.method": method},
+            kind=SpanKind.SERVER,
+            parent=telemetry.called_from(_traceparent(scope)),
         ) as span:
             try:
                 await self.app(scope, receive, send_and_note)

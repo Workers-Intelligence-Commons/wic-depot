@@ -177,12 +177,9 @@ def test_a_depot_sends_linked_traces_exact_counts_and_logs_without_private_data(
     try:
         url = start(collector.url)
         email = f"{SECRETS['mailbox']}@example.test"
-        chosen_trace = "a" * 32
-        headers = {
-            "X-Forwarded-For": SECRETS["header"],
-            "User-Agent": SECRETS["header"],
-            "traceparent": f"00-{chosen_trace}-{'b' * 16}-00",
-        }
+        headers = {"X-Forwarded-For": SECRETS["header"], "User-Agent": SECRETS["header"]}
+        caller_trace, caller_span = "a" * 32, "b" * 16
+        asks_not_to_record = {"traceparent": f"00-{caller_trace}-{caller_span}-00"}
         with httpx.Client(base_url=url, headers=headers) as client:
             otp = _sign_in(client, printed, email)
             session = client.cookies["depot_session"] if "depot_session" in client.cookies else next(iter(client.cookies.values()))
@@ -202,9 +199,9 @@ def test_a_depot_sends_linked_traces_exact_counts_and_logs_without_private_data(
             )
             assert added.status_code == 201
             text_id = added.json()["id"]
-            assert client.post("/api/search", json={"search": SECRETS["search"]}).status_code == 200
+            assert client.post("/api/search", json={"search": SECRETS["search"]}, headers=asks_not_to_record).status_code == 200
             client.get(f"/{SECRETS['path']}?q={SECRETS['query']}")
-            client.get(f"/api/texts/{SECRETS['path']}")
+            client.get(f"/api/texts/{SECRETS['path']}", headers={"traceparent": SECRETS["header"]})
             client.get(f"/api/auth/oidc/callback?code={SECRETS['code']}&state={SECRETS['query']}")
             # PostgreSQL cannot store this name: an exception nothing handles, with the value in reach.
             unstorable = {"code": "BAD", "name": f"{SECRETS['license']}\x00", "text": "t"}
@@ -257,7 +254,8 @@ def test_a_depot_sends_linked_traces_exact_counts_and_logs_without_private_data(
     failed = [span for span in spans if attributes(span).get("http.response.status_code") == 500 or span.status.code == 2]
     assert any(span.name == "POST /api/licenses" for span in failed)
     assert not any("/v1/health" in span.name for span in spans)
-    assert bytes.fromhex(chosen_trace) not in {span.trace_id for span in spans}
+    searched = by_name["POST /api/search"]
+    assert (searched.trace_id.hex(), searched.parent_span_id.hex()) == (caller_trace, caller_span)
 
     about = [
         (instance, point.count)
