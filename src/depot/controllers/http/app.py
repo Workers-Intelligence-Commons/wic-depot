@@ -3,6 +3,7 @@
 import asyncio
 import json
 import threading
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from ...config import ServiceConfig
 from ...runtime import DepotRuntime
 from .api import build_api_router
 from .problems import SERVICE_VERSION, count_json_values, host_allowed, problem_response
+from .tracing import TraceRequests
 from .v1 import build_v1_router
 
 DEFAULT_UI_DIR = Path(__file__).resolve().parents[2] / "interface"
@@ -27,6 +29,7 @@ def create_app(
     runtime_or_config: DepotRuntime | ServiceConfig,
     *,
     ui_dir: Path | None = None,
+    on_stop: Callable[[], None] | None = None,
 ) -> FastAPI:
     """Create the stateless FastAPI ASGI app suitable for Granian."""
     runtime = (
@@ -43,8 +46,18 @@ def create_app(
             yield
         finally:
             runtime.close()
+            if on_stop is not None:
+                on_stop()
 
-    app = FastAPI(title="wic-depot", version=SERVICE_VERSION, lifespan=lifespan, docs_url=None, redoc_url=None)
+    app = FastAPI(
+        title="wic-depot",
+        version=SERVICE_VERSION,
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        # FastAPI's own spans and logs carry raw URLs and exception messages: TraceRequests replaces them.
+        telemetry={"tracing": False, "logs": False, "metrics": True, "auto_configure": False},
+    )
     app.state.runtime = runtime
     inflight_lock = threading.Lock()
     inflight_count = 0
@@ -141,6 +154,7 @@ def create_app(
     async def _validation_error(_request: Request, exc: RequestValidationError):
         return problem_response("invalid", str(exc.errors()))
 
+    app.add_middleware(TraceRequests)
     app.include_router(build_v1_router(runtime))
     app.include_router(build_api_router(runtime))
 

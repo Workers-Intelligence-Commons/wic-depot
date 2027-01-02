@@ -7,14 +7,17 @@ license = "AGPL-3.0-or-later"
 requires-python = ">=3.14"
 # boto3: S3-compatible segment store; fastapi and granian: stateless HTTP/ASGI server;
 # jsonschema: item validation; numpy: arrays for digests and sizes cache;
+# opentelemetry: traces, metrics and logs, sent over OTLP;
 # psycopg: PostgreSQL driver; pyarrow: frozen sharded Parquet archives;
 # pyjwt: OIDC token verification; pyroaring: compact roaring bitmaps for snapshots and decision targets.
 dependencies = [
     "boto3>=1.35",
-    "fastapi>=0.115",
+    "fastapi>=0.170",
     "granian>=2.0",
     "jsonschema>=4.23",
     "numpy>=2.5",
+    "opentelemetry-exporter-otlp-proto-http>=1.46",
+    "opentelemetry-sdk>=1.46",
     "psycopg[binary,pool]>=3.3",
     "pyarrow>=18",
     "pyjwt[crypto]>=2.10",

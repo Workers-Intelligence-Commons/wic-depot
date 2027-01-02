@@ -8,6 +8,7 @@ import psycopg
 from pyroaring import BitMap
 
 from ..domain.errors import DepotError, NotFound, Refused
+from ..telemetry import jobs_restarted, trace_context
 
 DEFAULT_LEASE_SECONDS = 300
 FORBIDDEN_SPEC_KEYS = frozenset(
@@ -51,13 +52,14 @@ class JobRecord:
     created_at: datetime
     updated_at: datetime
     finished_at: datetime | None
+    trace_context: str | None
 
 
 _JOB_COLUMNS = """
     id, kind, state, priority, dedup_key, spec, account_id, decision_id,
     cursor_owner_id, cursor_text_num, processed_count, total_count,
     cancel_requested, restarts, worker_id, lease_expires_at, error,
-    created_at, updated_at, finished_at
+    created_at, updated_at, finished_at, trace_context
 """
 
 
@@ -83,6 +85,7 @@ def _row_to_job(row: tuple) -> JobRecord:
         created_at=row[17],
         updated_at=row[18],
         finished_at=row[19],
+        trace_context=row[20],
     )
 
 
@@ -133,13 +136,13 @@ def enqueue_job(
         if ignore_existing and dedup_key is not None:
             row = cur.execute(
                 """
-                INSERT INTO jobs (kind, state, priority, dedup_key, spec, account_id, total_count)
-                VALUES (%s, 'queued', %s, %s, %s::JSONB, %s, %s)
+                INSERT INTO jobs (kind, state, priority, dedup_key, spec, account_id, total_count, trace_context)
+                VALUES (%s, 'queued', %s, %s, %s::JSONB, %s, %s, %s)
                 ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL AND state IN ('queued', 'running')
                 DO NOTHING
                 RETURNING id
                 """,
-                (kind.strip(), priority, dedup_key, json.dumps(spec), account_id, total),
+                (kind.strip(), priority, dedup_key, json.dumps(spec), account_id, total, trace_context()),
             ).fetchone()
             if row is None:
                 existing = cur.execute(
@@ -156,11 +159,11 @@ def enqueue_job(
             try:
                 row = cur.execute(
                     """
-                    INSERT INTO jobs (kind, state, priority, dedup_key, spec, account_id, total_count)
-                    VALUES (%s, 'queued', %s, %s, %s::JSONB, %s, %s)
+                    INSERT INTO jobs (kind, state, priority, dedup_key, spec, account_id, total_count, trace_context)
+                    VALUES (%s, 'queued', %s, %s, %s::JSONB, %s, %s, %s)
                     RETURNING id
                     """,
-                    (kind.strip(), priority, dedup_key, json.dumps(spec), account_id, total),
+                    (kind.strip(), priority, dedup_key, json.dumps(spec), account_id, total, trace_context()),
                 ).fetchone()
             except psycopg.errors.UniqueViolation as err:
                 raise JobBusy(f"an active job already holds dedup key {dedup_key!r}") from err
@@ -197,7 +200,9 @@ def recover_expired_leases(conn: psycopg.Connection) -> int:
               AND lease_expires_at <= now()
             """
         )
-        return int(row.rowcount or 0)
+        restarted = int(row.rowcount or 0)
+    jobs_restarted(restarted)
+    return restarted
 
 
 def claim_next_job(

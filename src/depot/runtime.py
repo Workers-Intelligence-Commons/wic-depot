@@ -1,6 +1,7 @@
 """Runtime container owning pooled DB connections, SegmentStore, auth providers, and invalidator."""
 
-from depot.adapters import HttpFollowTransport, OidcAuthProvider, SmtpEmailSender, TerminalEmailSender
+from depot import telemetry
+from depot.adapters import HttpFollowTransport, ObservedSegmentStore, OidcAuthProvider, SmtpEmailSender, TerminalEmailSender
 from depot.ports import EmailSender, FollowTransport, OidcProvider, OtpProvider, SegmentStore
 from depot.repositories.database import DatabasePool, apply_migrations
 from depot.repositories.segment_dicts import ZstdDictStore
@@ -63,7 +64,10 @@ class DepotRuntime:
             if self._owns_worker_pool
             else self.pool
         )
-        self.store = store if store is not None else build_segment_store(config)
+        telemetry.watch_pool("main", self.pool)
+        if self.worker_pool is not self.pool:
+            telemetry.watch_pool("worker", self.worker_pool)
+        self.store: SegmentStore = ObservedSegmentStore(store if store is not None else build_segment_store(config))
         self.dict_store = ZstdDictStore(self.store)
         self.reader = ContentReader(self.store, self.dict_store)
         self.accounts = AccountService(config.identity_secret)

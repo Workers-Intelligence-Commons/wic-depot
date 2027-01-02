@@ -89,6 +89,7 @@ The web interface uses `/api/` for session login, structured search, content wri
 | `DEPOT_REQUEST_BYTES`, `DEPOT_MAX_JSON_VALUES`, `DEPOT_REQUEST_SECONDS` | Request body size, JSON value count, and timeout limits enforced on incoming HTTP requests |
 | `DEPOT_EMBEDDED_WORKER` | Run the background job and maintenance loop inside `depot serve` as a daemon thread (default `false`; `true` in `compose.dev.yaml`). When `false`, run `depot worker` separately. |
 | `DEPOT_REQUIRE_PG_REPACK` | Fail fast at startup when the PostgreSQL `pg_repack` extension (and the `pg_repack` CLI binary on workers) is missing (default `true`; `false` in `compose.dev.yaml` for local dev). |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Address of an OpenTelemetry collector that takes OTLP over HTTP, for example `http://127.0.0.1:4318`. Traces, metrics and logs are sent there. Nothing is sent when it is unset. The other standard `OTEL_*` variables of the Python SDK apply too. |
 | `DEPOT_MIGRATIONS_DIR` | Override location of numbered `.sql` migration files |
 
 ## Backups

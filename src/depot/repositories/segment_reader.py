@@ -8,6 +8,7 @@ import psycopg
 
 from .segment_dicts import ZstdDictStore
 from ..ports.segment_store import PartNotFound, SegmentStore
+from ..telemetry import cache_read
 
 PartKey = tuple[int, int, bytes]  # (owner_id, text_num, raw_sha256)
 DEFAULT_CACHE_BYTES = 64 << 20  # 64 MiB
@@ -124,6 +125,7 @@ class ContentReader:
             else:
                 missing.append(key)
 
+        cache_read(len(results), len(missing))
         if not missing:
             return results
 

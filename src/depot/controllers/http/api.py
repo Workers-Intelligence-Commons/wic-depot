@@ -34,6 +34,7 @@ from depot.services.snapshot_sizes import read_sizes_page
 from depot.services.snapshots import create_snapshot, get_snapshot, list_snapshots
 
 from ...runtime import DepotRuntime
+from ...telemetry import sign_in
 from .problems import problem_response
 
 SESSION_COOKIE = "wic_depot_session"
@@ -268,9 +269,12 @@ def build_api_router(runtime: DepotRuntime) -> APIRouter:
                 acct_id = runtime.accounts.resolve_or_create_account(conn, identity, link_to_account_id=link_to)
                 token = runtime.accounts.create_session(conn, acct_id)
         except LinkConflict as err:
+            sign_in("oidc", "conflict")
             return problem_response("refused", str(err), status=409)
         except (AuthError, Unauthenticated) as err:
+            sign_in("oidc", "failed")
             return problem_response("invalid", str(err), status=401)
+        sign_in("oidc", "done")
 
         accept = (request.headers.get("accept") or "").lower()
         resp: Response
@@ -304,9 +308,12 @@ def build_api_router(runtime: DepotRuntime) -> APIRouter:
                 acct_id = runtime.accounts.resolve_or_create_account(conn, identity, link_to_account_id=link_to)
                 token = runtime.accounts.create_session(conn, acct_id)
         except LinkConflict as err:
+            sign_in("email", "conflict")
             return problem_response("refused", str(err), status=409)
         except (AuthError, Unauthenticated) as err:
+            sign_in("email", "failed")
             return problem_response("invalid", str(err), status=401)
+        sign_in("email", "done")
 
         resp = JSONResponse({"account_id": acct_id})
         _set_session_cookie(resp, runtime, token)

@@ -124,6 +124,18 @@ The `AuthProvider` interface defines a ports-and-adapters boundary with two conf
 
 When an operator must contact a contributor about an incident, the operator looks up the contact through CLI admin commands only (`depot account contact <id> --by <operator account id>` and `depot decision contact <id> --by <operator account id>`). Each lookup adds a row to the private table `contact_lookups`, with the operator's `account_id`, the account looked up, and the time. The operator's account is declared on the command line, not verified. No HTTP route exposes private contacts, and `wic-depot` has no web administrator role.
 
+## Telemetry
+
+A depot describes its own work in traces, metrics and logs, in OpenTelemetry form. Each process sends them over OTLP to the collector that `OTEL_EXPORTER_OTLP_ENDPOINT` names, and sends nothing without it. Log lines also go to standard error.
+
+`src/depot/telemetry.py` is the only way in. A job continues the trace of the request that queued it, through `jobs.trace_context`. A caller's own trace headers are ignored.
+
+Telemetry can be lost and is not kept forever, so it is never the record of who did what. That record is in PostgreSQL. Telemetry carries the numbers of jobs, decisions, erasures and snapshots, which lead to it.
+
+Telemetry may leave the machine. Never put content, a title, a search, a written reason, a contact, an IP address, a token, an account id, a raw URL, an SQL value or the message of an exception in it. FastAPI's own traces and logs stay off, because they carry raw URLs and exception messages.
+
+Counters and durations add up across processes. The gauges `depot.jobs.*`, `depot.erasures.*`, `depot.changes.*` and `depot.maintenance.last_success` do not: each process that runs maintenance reports the same facts, so read their maximum.
+
 ## Commit-ordered clones and pulls
 
 Clones and incremental pulls read changes in commit order through an abstract HTTP follow protocol independent of internal PostgreSQL tables. The follow protocol reads current post-erasure metadata and content rather than duplicating raw text or titles in a separate event log, and it replicates `accounts` without `account_links` or `sessions`. Under PostgreSQL MVCC, concurrent transactions can start in one order and commit in another, so filtering pulls on a sequence assigned at transaction start could skip a transaction that committed late.

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from email.message import EmailMessage
 
 from ..ports.auth_provider import ProviderError
+from ..telemetry import call
 
 
 @dataclass(frozen=True)
@@ -34,7 +35,10 @@ class SmtpEmailSender:
             f"It expires in {ttl_minutes} minutes.\n"
         )
         try:
-            with smtplib.SMTP(self.config.host, self.config.port, timeout=self.config.timeout) as client:
+            with (
+                call("smtp", "send"),
+                smtplib.SMTP(self.config.host, self.config.port, timeout=self.config.timeout) as client,
+            ):
                 if self.config.use_tls:
                     client.starttls()
                 if self.config.username and self.config.password:

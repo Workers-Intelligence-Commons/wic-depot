@@ -1,10 +1,15 @@
 """Background worker running job queue, physical erasures, compaction, sequencer, and count flusher."""
 
-import logging
 import signal
 import threading
+import time
 import uuid
 
+from opentelemetry.trace import SpanKind
+
+from depot import telemetry
+from depot.domain.lines import ERROR
+from depot.repositories.backlog import measure_backlog
 from depot.repositories.changes import advance_commit_seq
 from depot.repositories.counts import flush_count_deltas
 from depot.repositories.database import (
@@ -14,7 +19,16 @@ from depot.repositories.database import (
     try_advisory_lock,
 )
 from depot.repositories.erasure_worker import fetch_retryable_pending_erasure_ids
-from depot.repositories.jobs import claim_next_job, enqueue_job, fail_job, finish_job, recover_expired_leases, requeue_job
+from depot.repositories.jobs import (
+    JobRecord,
+    claim_next_job,
+    enqueue_job,
+    fail_job,
+    finish_job,
+    get_job,
+    recover_expired_leases,
+    requeue_job,
+)
 from depot.repositories.segment_compactor import compact_staging, merge_l0_segments
 from depot.services.email_otp import purge_expired_otp_challenges
 from depot.services.erasure_worker import run_physical_erasure_pass, sweep_obsolete_segments
@@ -23,8 +37,6 @@ from depot.services.snapshot_freeze import freeze_snapshot, rewrite_frozen_snaps
 from depot.services.snapshot_sizes import build_sizes_cache
 
 from .runtime import DepotRuntime
-
-_logger = logging.getLogger(__name__)
 
 
 def run_maintenance_tick(
@@ -42,6 +54,7 @@ def run_maintenance_tick(
             return {"skipped": True}
         try:
             sealed = advance_commit_seq(conn)
+            telemetry.backlog_measured(measure_backlog(conn))
             deltas_flushed = flush_count_deltas(conn)
             otp_purged = purge_expired_otp_challenges(conn)
             swept = sweep_obsolete_segments(conn, runtime.store)
@@ -87,34 +100,63 @@ def run_worker_once(
         if job is None:
             return False
 
-        try:
-            if job.kind == "erasure":
-                eid = int(job.spec["erasure_id"])
-                report = run_physical_erasure_pass(
-                    conn,
-                    runtime.store,
-                    erasure_id=eid,
-                    snapshot_rewriter=rewrite_frozen_snapshot_for_erasure,
-                )
-                if report.erasures_deferred > 0:
-                    requeue_job(conn, job.id)
-                elif report.erasures_still_pending > 0:
-                    fail_job(conn, job.id, "erasure still has pending tasks")
-                else:
-                    finish_job(conn, job.id, state="done")
-            elif job.kind == "mass_update":
-                run_mass_update_job(conn, job.id, wid)
-            elif job.kind == "snapshot_freeze":
-                freeze_snapshot(conn, runtime.store, str(job.spec["snapshot_id"]))
-                finish_job(conn, job.id, state="done")
-            elif job.kind == "snapshot_sizes":
-                build_sizes_cache(conn, runtime.store, str(job.spec["snapshot_id"]))
-                finish_job(conn, job.id, state="done")
-            else:
-                fail_job(conn, job.id, f"unsupported job kind {job.kind!r}")
-        except Exception as err:
-            fail_job(conn, job.id, str(err))
+        _run_traced(conn, runtime, job, wid)
         return True
+
+
+def _run_traced(conn, runtime: DepotRuntime, job: JobRecord, worker_id: str) -> None:
+    """Run one job in the trace of the operation that queued it, and record how it ended."""
+    fields = {"depot.job.id": job.id, "depot.job.kind": job.kind}
+    for name in ("erasure_id", "snapshot_id"):
+        if name in job.spec:
+            fields[f"depot.{name.replace('_', '.')}"] = job.spec[name]
+    parent = telemetry.continued(job.trace_context)
+    with telemetry.span(f"job {job.kind}", fields, kind=SpanKind.CONSUMER, parent=parent) as span:
+        telemetry.log("job started", fields)
+        started = time.perf_counter()
+        failure = "job_failed"
+        try:
+            _run_job(conn, runtime, job, worker_id)
+        except Exception as err:
+            failure = telemetry.error_type(err)
+            telemetry.log("job failed", fields, level=ERROR, error=err)
+            fail_job(conn, job.id, str(err))
+        ended = get_job(conn, job.id)
+        if ended.decision_id is not None:
+            fields["depot.decision.id"] = ended.decision_id
+        outcome = "requeued" if ended.state in ("queued", "running") else ended.state
+        span.set_attributes({**fields, "depot.job.outcome": outcome})
+        if outcome == "failed":
+            telemetry.fail_span(span, failure)
+        telemetry.job_ran(job.kind, outcome, time.perf_counter() - started)
+        telemetry.log("job ended", {**fields, "depot.job.outcome": outcome})
+
+
+def _run_job(conn, runtime: DepotRuntime, job: JobRecord, worker_id: str) -> None:
+    if job.kind == "erasure":
+        eid = int(job.spec["erasure_id"])
+        report = run_physical_erasure_pass(
+            conn,
+            runtime.store,
+            erasure_id=eid,
+            snapshot_rewriter=rewrite_frozen_snapshot_for_erasure,
+        )
+        if report.erasures_deferred > 0:
+            requeue_job(conn, job.id)
+        elif report.erasures_still_pending > 0:
+            fail_job(conn, job.id, "erasure still has pending tasks")
+        else:
+            finish_job(conn, job.id, state="done")
+    elif job.kind == "mass_update":
+        run_mass_update_job(conn, job.id, worker_id)
+    elif job.kind == "snapshot_freeze":
+        freeze_snapshot(conn, runtime.store, str(job.spec["snapshot_id"]))
+        finish_job(conn, job.id, state="done")
+    elif job.kind == "snapshot_sizes":
+        build_sizes_cache(conn, runtime.store, str(job.spec["snapshot_id"]))
+        finish_job(conn, job.id, state="done")
+    else:
+        fail_job(conn, job.id, f"unsupported job kind {job.kind!r}")
 
 
 def run_worker_loop(
@@ -134,17 +176,22 @@ def run_worker_loop(
         ran = False
         try:
             ran = run_worker_once(runtime, pool=pool, worker_id=wid)
-        except Exception:
-            _logger.exception("worker job tick failed")
+        except Exception as err:
+            telemetry.log("worker could not take a job", level=ERROR, error=err)
             stop.wait(poll_seconds)
             continue
 
         idle_ticks += 1
         if idle_ticks >= ticks_per_maint:
+            started = time.perf_counter()
             try:
-                run_maintenance_tick(runtime, pool=pool)
-            except Exception:
-                _logger.exception("worker maintenance tick failed")
+                report = run_maintenance_tick(runtime, pool=pool)
+            except Exception as err:
+                telemetry.maintenance_ran(time.perf_counter() - started, err)
+                telemetry.log("maintenance failed", level=ERROR, error=err)
+            else:
+                if not report.get("skipped"):
+                    telemetry.maintenance_ran(time.perf_counter() - started)
             idle_ticks = 0
 
         if not ran:

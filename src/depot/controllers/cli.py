@@ -13,6 +13,7 @@ from depot.services.snapshot_freeze import freeze_snapshot
 from depot.services.snapshot_sizes import build_sizes_cache
 from depot.services.snapshots import create_snapshot, list_snapshots
 
+from .. import telemetry
 from ..config import ServiceConfig, build_segment_store
 from ..runtime import DepotRuntime, build_follow_transport, open_db_pool
 from ..worker import run_worker_forever
@@ -87,12 +88,19 @@ def cmd_serve(args) -> int:
         interface=Interfaces.ASGI,
         factory=True,
         workers=args.workers,
+        log_dictconfig={
+            "formatters": {
+                "generic": {"()": "depot.telemetry.LineFormatter"},
+                "access": {"()": "depot.telemetry.LineFormatter"},
+            }
+        },
     )
     server.serve()
     return 0
 
 
 def cmd_worker(args) -> int:
+    started = telemetry.start("worker")
     cfg = _config()
     rt = DepotRuntime(cfg, store=build_segment_store(cfg))
     try:
@@ -103,6 +111,7 @@ def cmd_worker(args) -> int:
         run_worker_forever(rt, poll_seconds=args.poll)
     finally:
         rt.close()
+        started.close()
     return 0
 
 
@@ -235,10 +244,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--takedown-contact", required=True)
     p_init.add_argument("--upstream")
     p_init.add_argument("--if-not-exists", action="store_true")
-    p_init.set_defaults(func=cmd_init)
+    p_init.set_defaults(func=cmd_init, traced=True)
 
     p_mig = sub.add_parser("migrate", help="apply pending SQL migrations")
-    p_mig.set_defaults(func=cmd_migrate)
+    p_mig.set_defaults(func=cmd_migrate, traced=True)
 
     p_serve = sub.add_parser("serve", help="serve /v1/, /api/, and web UI via Granian")
     p_serve.add_argument("--host", default="0.0.0.0")
@@ -281,32 +290,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_sn.add_argument("--name")
     p_sn.add_argument("--build-sizes", action="store_true")
     p_sn.add_argument("--by", type=int, required=True, metavar="ACCOUNT_ID", help="your own account id, recorded as responsible")
-    p_sn.set_defaults(func=cmd_snapshot_new)
+    p_sn.set_defaults(func=cmd_snapshot_new, traced=True)
     p_sl = snap_sub.add_parser("list")
     p_sl.set_defaults(func=cmd_snapshot_list)
     p_sf = snap_sub.add_parser("freeze")
     p_sf.add_argument("snapshot_id")
-    p_sf.set_defaults(func=cmd_snapshot_freeze)
+    p_sf.set_defaults(func=cmd_snapshot_freeze, traced=True)
 
     p_pull = sub.add_parser("pull", help="pull sealed changes from an upstream depot over HTTP")
     p_pull.add_argument("upstream_url")
-    p_pull.set_defaults(func=cmd_pull)
+    p_pull.set_defaults(func=cmd_pull, traced=True)
 
     p_maint = sub.add_parser("maintenance", help="run administrative maintenance commands")
     maint_sub = p_maint.add_subparsers(dest="action", required=True)
     p_ph = maint_sub.add_parser("prune-history", help="drop old history partitions covered by ready frozen snapshots")
     p_ph.add_argument("--keep-recent-snapshots", type=int, default=2)
     p_ph.add_argument("--min-keep-change-id", type=int)
-    p_ph.set_defaults(func=cmd_maintenance_prune_history)
+    p_ph.set_defaults(func=cmd_maintenance_prune_history, traced=True)
 
     return parser
+
+
+def _run_traced(args) -> int:
+    started = telemetry.start("command")
+    try:
+        with telemetry.span(" ".join(filter(None, ["depot", args.command, getattr(args, "action", None)]))):
+            return int(args.func(args))
+    finally:
+        started.close()
 
 
 def entry(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        return int(args.func(args))
+        return _run_traced(args) if getattr(args, "traced", False) else int(args.func(args))
     except (DepotError, LookupError, ValueError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 2

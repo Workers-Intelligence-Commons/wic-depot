@@ -20,11 +20,13 @@ AGPL-3.0-or-later.
 | botocore | 1.45.10 | Apache-2.0 |
 | certifi | 2026.11.20 | MPL-2.0 |
 | cffi | 2.1.1 | MIT-0 |
+| charset-normalizer | 3.5.3 | MIT |
 | click | 8.5.1 | BSD-3-Clause |
 | colorama | 0.4.6 | BSD-3-Clause (Windows only) |
 | cryptography | 51.0.1 | Apache-2.0 OR BSD-3-Clause |
 | execnet | 2.1.2 | MIT |
 | fastapi | 0.170.7 | MIT |
+| googleapis-common-protos | 1.76.0 | Apache-2.0 |
 | granian | 3.0.0 | BSD-3-Clause |
 | greenlet | 3.5.6 | MIT AND PSF-2.0 |
 | h11 | 0.16.0 | MIT |
@@ -38,9 +40,17 @@ AGPL-3.0-or-later.
 | jsonschema-specifications | 2025.9.1 | MIT |
 | numpy | 2.5.4 | BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0 |
 | opentelemetry-api | 1.46.2 | Apache-2.0 |
+| opentelemetry-exporter-http-transport | 0.67b2 | Apache-2.0 |
+| opentelemetry-exporter-otlp-common | 0.67b2 | Apache-2.0 |
+| opentelemetry-exporter-otlp-proto-common | 1.46.2 | Apache-2.0 |
+| opentelemetry-exporter-otlp-proto-http | 1.46.2 | Apache-2.0 |
+| opentelemetry-proto | 1.46.2 | Apache-2.0 |
+| opentelemetry-sdk | 1.46.2 | Apache-2.0 |
+| opentelemetry-semantic-conventions | 0.67b2 | Apache-2.0 |
 | packaging | 26.3 | Apache-2.0 OR BSD-2-Clause |
 | playwright | 1.66.1 | Apache-2.0 (browser tests only) |
 | pluggy | 1.6.0 | MIT |
+| protobuf | 7.37.1 | BSD-3-Clause |
 | psycopg | 3.3.11 | LGPL-3.0-only |
 | psycopg-binary | 3.3.11 | LGPL-3.0-only |
 | psycopg-pool | 3.3.4 | LGPL-3.0-only |
@@ -56,6 +66,7 @@ AGPL-3.0-or-later.
 | python-dateutil | 4.0.0 | BSD-3-Clause |
 | pyyaml | 6.0.3 | MIT |
 | referencing | 0.37.0 | MIT |
+| requests | 2.34.2 | Apache-2.0 |
 | rpds-py | 2026.9.1 | MIT |
 | s3transfer | 0.19.5 | Apache-2.0 |
 | sortedcontainers | 2.4.0 | Apache-2.0 |

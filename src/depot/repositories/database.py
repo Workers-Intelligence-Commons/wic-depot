@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -9,9 +10,13 @@ from pathlib import Path
 import psycopg
 from psycopg_pool import ConnectionPool
 
+from ..telemetry import call, log
+
 DEFAULT_MIGRATIONS_DIR = Path(__file__).resolve().parents[3] / "migrations"
 ADVISORY_LOCK_KEY = 0x5749435F444550  # "WIC_DEP"
 MAINTENANCE_LOCK_KEY = 0x5749435F4D4149  # "WIC_MAI"
+REPOSITORIES = "depot.repositories."
+SQL_VERBS = frozenset({"SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "SET", "LISTEN", "VACUUM"})
 
 
 class PgError(Exception):
@@ -24,6 +29,31 @@ class MigrationError(PgError):
 
 class MigrationChecksumMismatch(MigrationError):
     """An already-applied migration file changed on disk."""
+
+
+class ObservedCursor(psycopg.Cursor):
+    """Times and traces each statement under the repository function that sent it, never its SQL or values."""
+
+    def execute(self, query, params=None, **options):
+        with call("postgresql", *_statement(query)):
+            return super().execute(query, params, **options)
+
+    def executemany(self, query, params_seq, **options):
+        with call("postgresql", *_statement(query)):
+            return super().executemany(query, params_seq, **options)
+
+
+def _statement(query) -> tuple[str, str | None]:
+    """The SQL verb of a statement, and the repository function it comes from."""
+    words = query.split(None, 1) if isinstance(query, str) else []
+    verb = words[0].upper() if words and words[0].upper() in SQL_VERBS else "OTHER"
+    frame = sys._getframe(2)
+    while frame is not None:
+        module = frame.f_globals.get("__name__", "")
+        if module.startswith(REPOSITORIES) and module != __name__:
+            return verb, f"{module.removeprefix(REPOSITORIES)}.{frame.f_code.co_name}"
+        frame = frame.f_back
+    return verb, None
 
 
 class DatabasePool:
@@ -50,7 +80,7 @@ class DatabasePool:
             min_size=min_size,
             max_size=max_size,
             open=open_pool,
-            kwargs={"autocommit": True, "prepare_threshold": 0},
+            kwargs={"autocommit": True, "prepare_threshold": 0, "cursor_factory": ObservedCursor},
             configure=_configure,
         )
 
@@ -65,6 +95,10 @@ class DatabasePool:
         """Yield a pooled connection inside an explicit transaction."""
         with self._pool.connection() as conn, conn.transaction():
             yield conn
+
+    def get_stats(self) -> dict[str, int]:
+        """Return the pool's connection counts."""
+        return self._pool.get_stats()
 
     def close(self) -> None:
         """Close all pooled connections."""
@@ -125,6 +159,7 @@ def apply_migrations(conn: psycopg.Connection, migrations_dir: Path | None = Non
                     (version, digest),
                 )
             applied.append(version)
+            log("migration applied", {"depot.migration": version})
     finally:
         with conn.transaction():
             conn.execute("SELECT pg_advisory_unlock(%s)", (ADVISORY_LOCK_KEY,), prepare=False)

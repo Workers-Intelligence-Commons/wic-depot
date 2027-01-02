@@ -9,6 +9,7 @@ from pyroaring import BitMap
 
 from ..domain import ids, licenses, policy
 from ..domain.errors import NotFound, Refused
+from ..domain.lines import WARNING
 from ..domain.policy import combine_status
 from ..domain.status import ADMITTED, UNDER_REVIEW, status_to_int, status_to_str
 from ..repositories import catalog as catalog_repo
@@ -17,6 +18,7 @@ from ..repositories.changes import record_change
 from ..repositories.counts import CountDelta, record_deltas
 from ..repositories.jobs import DEFAULT_LEASE_SECONDS, JobBusy, JobRecord, get_job, list_jobs, request_cancel
 from ..repositories.lookups import ensure_score_name, ensure_tag, get_about, owner_id_by_name, owner_names
+from ..telemetry import log
 
 from .snapshots import get_snapshot
 
@@ -365,6 +367,7 @@ def run_mass_update_job(
     try:
         validated = _validate_upfront(conn, action, params, targets)
     except Exception as err:
+        log("mass update refused", {"depot.job.id": job_id}, level=WARNING, error=err)
         failed = repo.fail_job(conn, job_id, str(err))
         return MassUpdateResult(job=failed, decision_id_str=None, slices_run=0, processed_this_run=0)
 

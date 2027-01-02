@@ -11,11 +11,12 @@ from datetime import UTC, datetime
 INFO, WARNING, ERROR = "INFO", "WARNING", "ERROR"
 
 
-def say(text, level=INFO):
+def say(text, level=INFO, stream=None):
     """Print text, at once and in one write, so that the lines of two
-    threads do not mix: on standard output for INFO, on standard error for
-    the other levels."""
+    threads do not mix: on stream, else on standard output for INFO and on
+    standard error for the other levels."""
     start = f"{datetime.now(UTC):%Y-%m-%d %H:%M:%S} {level}"
-    stream = sys.stdout if level == INFO else sys.stderr
+    if stream is None:
+        stream = sys.stdout if level == INFO else sys.stderr
     stream.write("".join(f"{start} {part}\n" if part else f"{start}\n" for part in str(text).split("\n")))
     stream.flush()

@@ -13,6 +13,7 @@ import jwt
 
 from ..ports.auth_provider import InvalidCredentials, ProviderError
 from ..ports.auth_provider import VerifiedIdentity
+from ..telemetry import call
 
 
 @dataclass(frozen=True)
@@ -103,7 +104,8 @@ class OidcAuthProvider:
             raise InvalidCredentials("OIDC token response did not include an id_token")
 
         try:
-            signing_key = self._jwks_client.get_signing_key_from_jwt(id_token)
+            with call("oidc", "signing_key"):
+                signing_key = self._jwks_client.get_signing_key_from_jwt(id_token)
             claims = jwt.decode(
                 id_token,
                 signing_key.key,
@@ -143,7 +145,7 @@ class OidcAuthProvider:
     def _get_json(self, url: str, headers: dict[str, str] | None = None) -> dict:
         req = urllib.request.Request(url, headers=headers or {}, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=self.config.timeout) as resp:
+            with call("oidc", "get"), urllib.request.urlopen(req, timeout=self.config.timeout) as resp:
                 raw = resp.read(self._MAX_RESPONSE_BYTES + 1)
                 if len(raw) > self._MAX_RESPONSE_BYTES:
                     raise ProviderError(f"OIDC GET {url} exceeded {self._MAX_RESPONSE_BYTES} bytes")
@@ -160,7 +162,7 @@ class OidcAuthProvider:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.config.timeout) as resp:
+            with call("oidc", "token"), urllib.request.urlopen(req, timeout=self.config.timeout) as resp:
                 raw = resp.read(self._MAX_RESPONSE_BYTES + 1)
                 if len(raw) > self._MAX_RESPONSE_BYTES:
                     raise ProviderError(f"OIDC POST {url} exceeded {self._MAX_RESPONSE_BYTES} bytes")

@@ -6,6 +6,7 @@ import urllib.request
 from collections.abc import Sequence
 
 from ..domain.errors import UpstreamUnreachable
+from ..telemetry import call
 
 
 class HttpFollowTransport:
@@ -24,7 +25,7 @@ class HttpFollowTransport:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method="GET" if data is None else "POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with call("upstream", path.rsplit("/", 1)[1]), urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 raw = resp.read(self.max_response_bytes + 1)
                 if len(raw) > self.max_response_bytes:
                     raise UpstreamUnreachable(f"follow response from {url} exceeded {self.max_response_bytes} bytes")

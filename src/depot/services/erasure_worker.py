@@ -9,10 +9,12 @@ from dataclasses import dataclass, field
 
 import psycopg
 
+from ..domain.lines import WARNING
 from ..ports.segment_store import SegmentStore
 from ..repositories import erasure_worker as repo
 from ..repositories.segment_compactor import DEFAULT_MAX_COALESCED, DEFAULT_MERGE_GAP
 from ..repositories.segment_reader import ContentReader
+from ..telemetry import log
 from .erasures import ERASURE_CHANNEL
 from .snapshot_freeze import SnapshotFreezeInProgress
 
@@ -107,6 +109,7 @@ class CacheInvalidator:
         self.stop()
 
     def _run(self) -> None:
+        lost = False
         while not self._stop.is_set():
             conn: psycopg.Connection | None = None
             try:
@@ -118,14 +121,20 @@ class CacheInvalidator:
                 with self._conn_lock:
                     self._conn = conn
                 self._ready.set()
+                if lost:
+                    log("cache invalidation listener restored")
+                lost = False
                 while not self._stop.is_set() and not conn.closed:
                     for notify in conn.notifies(timeout=0.25):
                         if self._stop.is_set():
                             break
                         self._handle_payload(notify.payload)
-            except Exception:
+            except Exception as err:
                 if self._stop.is_set():
                     break
+                if not lost:
+                    log("cache invalidation listener lost", level=WARNING, error=err)
+                lost = True
                 self._stop.wait(0.2)
             finally:
                 with self._conn_lock:
