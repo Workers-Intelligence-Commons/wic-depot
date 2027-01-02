@@ -6,6 +6,9 @@ a collector. Log lines are always written to standard error too.
 What is recorded here may leave the machine. Never pass content, a title, a
 search, a written reason, a contact, an IP address, a token, an account id, a
 raw URL, an SQL value or the message of an exception.
+
+It can be lost and is not kept forever: who did what is recorded in PostgreSQL,
+never only here.
 """
 
 import logging
@@ -372,12 +375,38 @@ def _observe() -> None:
         yield Observation(times.system, {"cpu.mode": "system"})
 
     gauge = _meter.create_observable_gauge
-    gauge("depot.jobs.queued", backlog("jobs_queued"), "{job}", "Jobs that wait for a worker.")
-    gauge("depot.jobs.queued.oldest_age", backlog("jobs_oldest_seconds"), "s", "Age of the oldest waiting job.")
-    gauge("depot.erasures.unfinished", backlog("erasures_unfinished"), "{erasure}", "Admitted erasures not yet carried out.")
-    gauge("depot.erasures.unfinished.oldest_age", backlog("erasures_oldest_seconds"), "s", "Time since the oldest of them was admitted.")
-    gauge("depot.changes.unnumbered.oldest_age", backlog("changes_oldest_seconds"), "s", "Age of the oldest change without its commit number.")
-    gauge("depot.maintenance.last_success", [maintenance], "s", "Unix time of this process's last complete maintenance pass.")
+    shared_by_all = "Each process that runs maintenance reports it: read the maximum, not the sum."
+    gauge("depot.jobs.queued", backlog("jobs_queued"), "{job}", f"Jobs that wait for a worker. {shared_by_all}")
+    gauge(
+        "depot.jobs.queued.oldest_age",
+        backlog("jobs_oldest_seconds"),
+        "s",
+        f"Age of the oldest waiting job. {shared_by_all}",
+    )
+    gauge(
+        "depot.erasures.unfinished",
+        backlog("erasures_unfinished"),
+        "{erasure}",
+        f"Admitted erasures not yet carried out. {shared_by_all}",
+    )
+    gauge(
+        "depot.erasures.unfinished.oldest_age",
+        backlog("erasures_oldest_seconds"),
+        "s",
+        f"Time since the oldest unfinished erasure was admitted. {shared_by_all}",
+    )
+    gauge(
+        "depot.changes.unnumbered.oldest_age",
+        backlog("changes_oldest_seconds"),
+        "s",
+        f"Age of the oldest change without its commit number. {shared_by_all}",
+    )
+    gauge(
+        "depot.maintenance.last_success",
+        [maintenance],
+        "s",
+        "Unix time of this process's last complete maintenance pass. Read the maximum, not the sum.",
+    )
     _meter.create_observable_up_down_counter(
         "db.client.connection.count", [connections], "{connection}", "Pooled PostgreSQL connections, by state."
     )

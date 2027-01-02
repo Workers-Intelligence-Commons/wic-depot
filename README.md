@@ -98,7 +98,6 @@ The web interface uses `/api/` for session login, structured search, content wri
 
 ## Documents
 
-- [Architecture](ARCHITECTURE.md): design of the PostgreSQL and immutable-segments engine
 - [Requirements](docs/requirements.md): rules every decision must satisfy
 - [Licenses](docs/licenses.md): accepted licenses and rules
 - [Conversations](docs/chat-format.md): JSON format for conversation items
