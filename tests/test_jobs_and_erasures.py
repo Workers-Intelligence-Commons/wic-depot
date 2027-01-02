@@ -646,13 +646,11 @@ def test_decide_erasure_concurrent_races_and_needle_revalidation(pg_pool: Databa
         th2.join(timeout=10.0)
         assert len(outcomes) == 2
         body = show_text(conn, reader, t_conc)["text"]
-        # Whichever ran first must remain erased (never overwritten/resurrected).
+        # Erasing SECRET_A first moves SECRET_B, whose erasure is then refused. Erasing SECRET_B first moves nothing.
         ok_ids = {eid for eid, st in outcomes if st == "ok"}
-        assert len(ok_ids) == 1
-        if ea in ok_ids:
-            assert "SECRET_A" not in body
-        else:
-            assert "SECRET_B" not in body
+        assert ok_ids in ({ea}, {ea, eb})
+        for eid, secret in ((ea, "SECRET_A"), (eb, "SECRET_B")):
+            assert (secret in body) == (eid not in ok_ids)
 
         # (c) Concurrent decide_erasure vs change_content: no stale kept_hashes leaking v2 secret.
         t_cc = add_texts(
