@@ -1,7 +1,6 @@
 """Email one-time passcode (OTP) verification service using accounts repository and EmailSender port."""
 
 import hmac
-import logging
 import secrets
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -20,7 +19,6 @@ from ..ports.auth_provider import (
 )
 from ..repositories import accounts as accounts_repo
 
-logger = logging.getLogger(__name__)
 DEFAULT_OTP_TTL = timedelta(minutes=10)
 DEFAULT_MAX_ATTEMPTS = 5
 MAX_CODES_PER_WINDOW = 5
@@ -53,6 +51,8 @@ class EmailOtpAuthProvider:
     ):
         if not identity_secret:
             raise ValueError("DEPOT_IDENTITY_SECRET must be non-empty")
+        if sink is None and sender is None:
+            raise ValueError("email login needs a way to deliver its codes")
         self.identity_secret = bytes(identity_secret)
         self.sink = sink
         self.sender = sender
@@ -60,7 +60,7 @@ class EmailOtpAuthProvider:
         self.max_attempts = max_attempts
 
     def send_code(self, conn: psycopg.Connection, email: str) -> int:
-        """Create a hashed OTP challenge and send the plaintext code via EmailSender or dev sink."""
+        """Create a hashed OTP challenge and send the plaintext code via EmailSender or sink."""
         normalized = normalize_email(email)
         code = f"{secrets.randbelow(10**8):08d}"
         email_digest = subject_hash(self.identity_secret, self.name, normalized)
@@ -118,9 +118,6 @@ class EmailOtpAuthProvider:
     def _deliver(self, email: str, code: str) -> None:
         if self.sink is not None:
             self.sink(email, code)
-            return
-        if self.sender is None:
-            logger.warning("EmailOtpAuthProvider dev mode (no SMTP): code for %s is %s", email, code)
             return
         self.sender.send_otp(email, code, int(self.ttl.total_seconds() // 60))
 

@@ -1,7 +1,7 @@
 """Runtime container owning pooled DB connections, SegmentStore, auth providers, and invalidator."""
 
-from depot.adapters import HttpFollowTransport, OidcAuthProvider, SmtpEmailSender
-from depot.ports import FollowTransport, OidcProvider, OtpProvider, SegmentStore
+from depot.adapters import HttpFollowTransport, OidcAuthProvider, SmtpEmailSender, TerminalEmailSender
+from depot.ports import EmailSender, FollowTransport, OidcProvider, OtpProvider, SegmentStore
 from depot.repositories.database import DatabasePool, apply_migrations
 from depot.repositories.segment_dicts import ZstdDictStore
 from depot.repositories.segment_reader import ContentReader
@@ -20,6 +20,15 @@ def open_db_pool(config: ServiceConfig, *, min_size: int = 1, max_size: int = 4)
 def build_follow_transport(upstream_url: str) -> FollowTransport:
     """Construct the HTTP adapter targeting an upstream depot's /v1/follow/* endpoints."""
     return HttpFollowTransport(upstream_url)
+
+
+def build_email_sender(config: ServiceConfig) -> EmailSender | None:
+    """Return the SMTP sender, else the terminal one when asked for, else None: no email login."""
+    if config.smtp_config is not None:
+        return SmtpEmailSender(config.smtp_config)
+    if config.otp_in_terminal:
+        return TerminalEmailSender()
+    return None
 
 
 class DepotRuntime:
@@ -63,12 +72,13 @@ class DepotRuntime:
             if oidc_provider is not None
             else (OidcAuthProvider(config.oidc_config) if config.oidc_config is not None else None)
         )
+        email_sender = build_email_sender(config)
         self.otp: OtpProvider | None = (
             otp_provider
             if otp_provider is not None
             else (
-                EmailOtpAuthProvider(config.identity_secret, sender=SmtpEmailSender(config.smtp_config))
-                if config.smtp_config is not None
+                EmailOtpAuthProvider(config.identity_secret, sender=email_sender)
+                if email_sender is not None
                 else None
             )
         )

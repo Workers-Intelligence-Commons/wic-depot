@@ -38,6 +38,7 @@ class ServiceConfig:
     s3_config: S3Config | None = None
     oidc_config: OidcConfig | None = None
     smtp_config: SmtpConfig | None = None
+    otp_in_terminal: bool = False
     cookie_secure: bool = True
     public_url: str | None = None
     allowed_hosts: frozenset[str] = field(
@@ -126,6 +127,7 @@ class ServiceConfig:
             s3_config=s3_cfg,
             oidc_config=oidc_cfg,
             smtp_config=smtp_cfg,
+            otp_in_terminal=_parse_bool(src.get("DEPOT_OTP_IN_TERMINAL"), False),
             cookie_secure=_parse_bool(src.get("DEPOT_COOKIE_SECURE"), True),
             public_url=public_url,
             allowed_hosts=allowed_hosts,

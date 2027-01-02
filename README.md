@@ -27,7 +27,7 @@ cd wic-depot
 docker compose -f compose.dev.yaml up -d --build --wait
 ```
 
-All settings already have local-development defaults in `compose.dev.yaml`. Copy `.env.example` to `.env` only when overriding them (for example to configure OIDC or SMTP). Production deployment configuration lives outside this repository. The container image excludes `apsw`, SQLite code, and the one-shot v1-to-v2 transfer script.
+All settings already have local-development defaults in `compose.dev.yaml`. Copy `.env.example` to `.env` only when overriding them (for example to configure OIDC or SMTP). To sign in without an SMTP server, enter any email address in the web app and read the code with `docker compose -f compose.dev.yaml logs depot`. Production deployment configuration lives outside this repository. The container image excludes `apsw`, SQLite code, and the one-shot v1-to-v2 transfer script.
 
 ## Running without Docker
 
@@ -83,6 +83,7 @@ The web interface uses `/api/` for session login, structured search, content wri
 | `DEPOT_S3_ENDPOINT`, `DEPOT_S3_BUCKET`, `DEPOT_S3_ACCESS_KEY`, `DEPOT_S3_SECRET_KEY`, `DEPOT_S3_REGION`, `DEPOT_S3_PREFIX` | S3-compatible bucket settings (versioning must stay disabled) |
 | `DEPOT_OIDC_ISSUER`, `DEPOT_OIDC_CLIENT_ID`, `DEPOT_OIDC_CLIENT_SECRET`, `DEPOT_OIDC_REDIRECT_URI` | Optional OIDC SSO login provider |
 | `DEPOT_SMTP_HOST`, `DEPOT_SMTP_PORT`, `DEPOT_SMTP_FROM`, `DEPOT_SMTP_USER`, `DEPOT_SMTP_PASSWORD`, `DEPOT_SMTP_STARTTLS` | Optional SMTP settings for 8-digit email OTP login |
+| `DEPOT_OTP_IN_TERMINAL` | Print email OTP codes in the depot's output when no SMTP server is set (default `false`; `true` in `compose.dev.yaml`). Whoever reads that output can sign in as anyone: keep it `false` on a shared depot. |
 | `DEPOT_COOKIE_SECURE` | Sets `Secure` on session cookies (default `true`). Set it to `false` only for local plain HTTP. |
 | `DEPOT_URL`, `DEPOT_HOSTS` | Public URL and allowed `Host` header names |
 | `DEPOT_REQUEST_BYTES`, `DEPOT_MAX_JSON_VALUES`, `DEPOT_REQUEST_SECONDS` | Request body size, JSON value count, and timeout limits enforced on incoming HTTP requests |

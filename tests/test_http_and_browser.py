@@ -699,3 +699,31 @@ def test_licenses_snapshots_and_contact_lookups_name_the_responsible_account(
         assert conn.execute("SELECT account_id, looked_up_account_id FROM contact_lookups").fetchall() == [
             (operator, contributor)
         ]
+
+
+def test_email_sign_in_without_smtp_prints_the_code_only_when_asked(pg_dsn, pg_pool, tmp_path, capsys, caplog):
+    import re
+
+    from fastapi.testclient import TestClient
+
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="local", maintainer="M", takedown_contact="t@example.test")
+    env = {
+        "DEPOT_POSTGRES_DSN": pg_dsn,
+        "DEPOT_IDENTITY_SECRET": "terminal-code-test-secret",
+        "DEPOT_SEGMENTS_DIR": str(tmp_path / "segments"),
+        "DEPOT_COOKIE_SECURE": "false",
+        "DEPOT_REQUIRE_PG_REPACK": "false",
+    }
+    with TestClient(create_app(DepotRuntime(ServiceConfig.from_env(env)))) as client:
+        assert client.post("/api/auth/otp/start", json={"email": "me@example.test"}).status_code >= 400
+
+    env["DEPOT_OTP_IN_TERMINAL"] = "true"
+    with TestClient(create_app(DepotRuntime(ServiceConfig.from_env(env)))) as client:
+        capsys.readouterr()
+        assert client.post("/api/auth/otp/start", json={"email": "me@example.test"}).status_code == 200
+        code = re.search(r"me@example\.test: (\d{8})", capsys.readouterr().out).group(1)
+        verified = client.post("/api/auth/otp/verify", json={"email": "me@example.test", "code": code})
+        assert verified.status_code == 200
+        assert client.get("/api/auth/me").json()["authenticated"] is True
+    assert code not in caplog.text
