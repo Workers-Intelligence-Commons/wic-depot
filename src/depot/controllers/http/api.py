@@ -342,8 +342,8 @@ def build_api_router(runtime: DepotRuntime) -> APIRouter:
     @router.post("/licenses")
     def api_add_license(request: Request, body: _LicenseBody):
         with runtime.pool.connection() as conn:
-            _require_account(conn, runtime, request)
-            lid = create_license(conn, body.code, body.name, body.text, allow_update=False)
+            acct_id = _require_account(conn, runtime, request)
+            lid = create_license(conn, acct_id, body.code, body.name, body.text, allow_update=False)
         return {"id": lid, "code": body.code}
 
     @router.post("/search")
@@ -474,7 +474,7 @@ def build_api_router(runtime: DepotRuntime) -> APIRouter:
     def api_create_snapshot(request: Request, body: _SnapshotCreateBody):
         with runtime.pool.connection() as conn:
             acct_id = _require_account(conn, runtime, request)
-            snap = create_snapshot(conn, note=body.note, name=body.name)
+            snap = create_snapshot(conn, acct_id, note=body.note, name=body.name)
             if body.build_sizes:
                 sizes_job = enqueue_snapshot_sizes(conn, snapshot_id=snap["id"], account_id=acct_id)
                 return {**snap, "sizes_job": _serialize_job(sizes_job)}

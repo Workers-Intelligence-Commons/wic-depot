@@ -66,14 +66,15 @@ def insert_snapshot(
     byte_count: int,
     digest: str,
     summary: dict,
+    account_id: int,
 ) -> int:
     row = cur.execute(
         """
         INSERT INTO snapshots (
             owner_id, snapshot_num, name, change_id, at_change_id, made_at,
-            origin, note, texts, characters, bytes, digest, summary
+            origin, note, texts, characters, bytes, digest, summary, account_id
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s::JSONB, %s, %s, %s, %s, %s, %s::JSONB)
+        VALUES (%s, %s, %s, %s, %s, %s, %s::JSONB, %s, %s, %s, %s, %s, %s::JSONB, %s)
         RETURNING id
         """,
         (
@@ -90,6 +91,7 @@ def insert_snapshot(
             byte_count,
             digest,
             json.dumps(summary),
+            account_id,
         ),
     ).fetchone()
     return int(row[0])

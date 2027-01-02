@@ -111,7 +111,7 @@ def cmd_account_contact(args) -> int:
     pool = _db_pool(cfg)
     try:
         with pool.connection() as conn:
-            contacts = lookup_account_contacts(conn, int(args.account_id))
+            contacts = lookup_account_contacts(conn, args.account_id, by=args.by)
     finally:
         pool.close()
     print(json.dumps({"account_id": int(args.account_id), "contacts": contacts}, indent=2))
@@ -123,7 +123,7 @@ def cmd_decision_contact(args) -> int:
     pool = _db_pool(cfg)
     try:
         with pool.connection() as conn:
-            info = lookup_decision_contacts_by_id(conn, args.decision_id)
+            info = lookup_decision_contacts_by_id(conn, args.decision_id, by=args.by)
     finally:
         pool.close()
     print(json.dumps(info, indent=2))
@@ -173,7 +173,7 @@ def cmd_snapshot_new(args) -> int:
         rt = DepotRuntime(cfg, store=build_segment_store(cfg))
         try:
             with rt.pool.connection() as conn:
-                snap = create_snapshot(conn, note=args.note, name=args.name)
+                snap = create_snapshot(conn, args.by, note=args.note, name=args.name)
                 build_sizes_cache(conn, rt.store, snap["id"])
         finally:
             rt.close()
@@ -181,7 +181,7 @@ def cmd_snapshot_new(args) -> int:
         pool = _db_pool(cfg)
         try:
             with pool.connection() as conn:
-                snap = create_snapshot(conn, note=args.note, name=args.name)
+                snap = create_snapshot(conn, args.by, note=args.note, name=args.name)
         finally:
             pool.close()
     print(json.dumps(snap, indent=2))
@@ -254,12 +254,14 @@ def build_parser() -> argparse.ArgumentParser:
     acct_sub = p_acct.add_subparsers(dest="action", required=True)
     p_acct_c = acct_sub.add_parser("contact", help="print private verified contacts linked to an account id")
     p_acct_c.add_argument("account_id", type=int)
+    p_acct_c.add_argument("--by", type=int, required=True, metavar="ACCOUNT_ID", help="your own account id, recorded as responsible")
     p_acct_c.set_defaults(func=cmd_account_contact)
 
     p_dec = sub.add_parser("decision", help="CLI-only private decision administration")
     dec_sub = p_dec.add_subparsers(dest="action", required=True)
     p_dec_c = dec_sub.add_parser("contact", help="print private verified contacts behind a decision id")
     p_dec_c.add_argument("decision_id")
+    p_dec_c.add_argument("--by", type=int, required=True, metavar="ACCOUNT_ID", help="your own account id, recorded as responsible")
     p_dec_c.set_defaults(func=cmd_decision_contact)
 
     p_jobs = sub.add_parser("jobs", help="inspect or cancel durable background jobs")
@@ -278,6 +280,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sn.add_argument("--note")
     p_sn.add_argument("--name")
     p_sn.add_argument("--build-sizes", action="store_true")
+    p_sn.add_argument("--by", type=int, required=True, metavar="ACCOUNT_ID", help="your own account id, recorded as responsible")
     p_sn.set_defaults(func=cmd_snapshot_new)
     p_sl = snap_sub.add_parser("list")
     p_sl.set_defaults(func=cmd_snapshot_list)

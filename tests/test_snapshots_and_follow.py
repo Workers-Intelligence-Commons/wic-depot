@@ -93,7 +93,7 @@ def test_repeatable_read_snapshot_and_history_resolution(pg_pool, tmp_path):
         conn.execute("DELETE FROM count_deltas")
         conn.execute("DELETE FROM counts")
 
-        snap = create_snapshot(conn, note="first snapshot")
+        snap = create_snapshot(conn, acct_id, note="first snapshot")
         assert snap["texts"] == 2
         assert snap["summary"]["kinds"]["plain"][0] == 2
         assert snap["summary"]["tags"]["alpha"][0] == 1
@@ -138,7 +138,7 @@ def test_frozen_parquet_archive_erasure_and_partition_drop(pg_pool, segment_stor
         decide_texts(conn, acct_id, "admitted", t_ids, reason="all good")
         compact_staging(conn, segment_store)
 
-        snap = create_snapshot(conn, note="freeze test")
+        snap = create_snapshot(conn, acct_id, note="freeze test")
         manifest = freeze_snapshot(conn, segment_store, snap["id"], max_rows_per_shard=2)
         assert manifest["format_version"] == 1
         assert manifest["digest"] == snap["digest"]
@@ -155,7 +155,7 @@ def test_frozen_parquet_archive_erasure_and_partition_drop(pg_pool, segment_stor
         assert drop_old_history_partitions(conn, keep_recent_snapshots=1) == []
 
         # Create an unfrozen snapshot at a change_id still in p0 -> p0 MUST NOT be dropped even with min_keep_change_id > 10M.
-        unfrozen = create_snapshot(conn, name="unfrozen-in-p0")
+        unfrozen = create_snapshot(conn, acct_id, name="unfrozen-in-p0")
         assert unfrozen["at_change_id"] < 10_000_000
         assert drop_old_history_partitions(conn, keep_recent_snapshots=0, min_keep_change_id=12_000_000) == []
 
@@ -282,7 +282,7 @@ def test_stateless_sizes_cache_and_prefetch_bytes(pg_pool, segment_store):
         ]
         t_ids = add_texts(conn, counting, dict_store, acct_id, inputs)
         decide_texts(conn, acct_id, "admitted", t_ids, reason="ok")
-        snap = create_snapshot(conn, note="sizes test")
+        snap = create_snapshot(conn, acct_id, note="sizes test")
         meta = build_sizes_cache(conn, counting, snap["id"])
         assert meta["entry_count"] == 120
         assert meta["entry_size"] == 14
@@ -344,7 +344,7 @@ def test_commit_ordered_http_follow_mvcc_and_privacy(pg_admin_dsn, pg_pool, tmp_
                 ],
             )
             decide_texts(uconn, up_acct, "admitted", [t_keep, t_remove, t_cut], reason="ok")
-            create_snapshot(uconn, note="before erasure")
+            create_snapshot(uconn, up_acct, note="before erasure")
 
             # Serve feed_head, feed_changes, feed_parts over a real stdlib HTTP server.
             from depot.repositories.changes import advance_commit_seq
@@ -408,7 +408,7 @@ def test_commit_ordered_http_follow_mvcc_and_privacy(pg_admin_dsn, pg_pool, tmp_
                         """
                     ).fetchone()[0]
                     assert int(up_dec_acct) != _fl_acct
-                    assert lookup_account_contacts(fconn, int(up_dec_acct)) == []
+                    assert lookup_account_contacts(fconn, int(up_dec_acct), by=_fl_acct) == []
                     assert fconn.execute(
                         "SELECT count(*) FROM account_links WHERE contact = 'upstream@example.test'"
                     ).fetchone()[0] == 0
@@ -497,7 +497,7 @@ def test_erasure_and_partition_drop_respect_building_freeze_and_sizes_from_parqu
             [NewTextInput(text="Alpha body", licenses=("CC0-1.0",)), NewTextInput(text="Beta body", licenses=("CC0-1.0",))],
         )
         decide_texts(conn, acct_id, "admitted", [t1, t2], reason="ok")
-        snap = create_snapshot(conn, note="building test")
+        snap = create_snapshot(conn, acct_id, note="building test")
         from depot.services.catalog import retag_texts
 
         # Create an updated revision so texts_history_p0 has rows.
@@ -701,7 +701,7 @@ def test_freeze_retries_on_concurrent_erasure_and_listing_prunes_shards(pg_pool:
             [NewTextInput(text=f"Sample doc {i}", licenses=("CC0-1.0",)) for i in range(6)],
         )
         decide_texts(conn, acct_id, "admitted", created, reason="ok")
-        snap = create_snapshot(conn, note="multi-shard")
+        snap = create_snapshot(conn, acct_id, note="multi-shard")
 
         # Inject an admitted erasure during the first freeze attempt.
         injected = {"done": False}
@@ -894,7 +894,7 @@ def test_frozen_snapshot_obsolete_objects_revision_preserve_and_fallback(pg_pool
         edit_credits(conn, acct_id, t1, CreditsPatch(title="T1 v2"))
         decide_texts(conn, acct_id, "admitted", [t1, t2], reason="ok")
         rev_at_snap = show_text(conn, reader, t1)["revision"]
-        snap = create_snapshot(conn, note="hard freeze")
+        snap = create_snapshot(conn, acct_id, note="hard freeze")
 
         # L3 #1: failed first freeze must not leave snapshot stranded in 'building'.
         orig_put = segment_store.put

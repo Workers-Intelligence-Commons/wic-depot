@@ -109,6 +109,13 @@ def fetch_account_contacts(conn: psycopg.Connection, account_id: int) -> list[tu
     ).fetchall()
 
 
+def insert_contact_lookup(conn: psycopg.Connection, account_id: int, looked_up_account_id: int) -> None:
+    conn.execute(
+        "INSERT INTO contact_lookups (account_id, looked_up_account_id) VALUES (%s, %s)",
+        (account_id, looked_up_account_id),
+    )
+
+
 def fetch_decision_for_contact(conn: psycopg.Connection, owner_name: str, decision_num: int) -> tuple | None:
     return conn.execute(
         """

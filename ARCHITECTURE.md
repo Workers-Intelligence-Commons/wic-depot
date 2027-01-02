@@ -122,7 +122,7 @@ Account data splits across three PostgreSQL tables by visibility:
 
 The `AuthProvider` interface defines a ports-and-adapters boundary with two configurable adapters. `OidcAuthProvider` delegates authentication and contact verification to the organization's SSO server or any standard OIDC provider. `EmailOtpAuthProvider` serves smaller depots without SSO by sending temporary verification codes over SMTP (or writing them to server logs in local development without SMTP).
 
-When an operator must contact a contributor about an incident, the operator looks up the contact through CLI admin commands only (`depot account contact <id>` and `depot decision contact <id>`). No HTTP route exposes private contacts, and `wic-depot` has no web administrator role.
+When an operator must contact a contributor about an incident, the operator looks up the contact through CLI admin commands only (`depot account contact <id> --by <operator account id>` and `depot decision contact <id> --by <operator account id>`). Each lookup adds a row to the private table `contact_lookups`, with the operator's `account_id`, the account looked up, and the time. The operator's account is declared on the command line, not verified. No HTTP route exposes private contacts, and `wic-depot` has no web administrator role.
 
 ## Commit-ordered clones and pulls
 

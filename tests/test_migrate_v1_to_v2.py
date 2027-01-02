@@ -169,12 +169,12 @@ def test_migrate_v1_sqlite_to_v2_preserves_data_digests_and_privacy(pg_dsn, pg_p
 
         # CLI-only contact lookup resolves private account_links!
         acct_id = t1["decisions"][0]["account_id"]
-        contacts = lookup_account_contacts(conn, acct_id)
+        contacts = lookup_account_contacts(conn, acct_id, by=acct_id)
         assert len(contacts) == 1
         assert contacts[0]["provider"] == "legacy_import"
         assert "Alice Martin" in contacts[0]["contact"]
         assert "alice@example.org" in contacts[0]["contact"]
 
-        dec_info = lookup_decision_contacts(conn, "legacy", 2)
+        dec_info = lookup_decision_contacts(conn, "legacy", 2, by=acct_id)
         assert dec_info["decision_id"] == "legacy-2"
         assert dec_info["contacts"][0]["contact"] == contacts[0]["contact"]

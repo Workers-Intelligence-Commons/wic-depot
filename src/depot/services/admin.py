@@ -62,6 +62,7 @@ def get_counts(conn: psycopg.Connection, *, include_pending: bool = True) -> dic
 
 def create_license(
     conn: psycopg.Connection,
+    account_id: int,
     code: str,
     name: str,
     text: str,
@@ -69,7 +70,7 @@ def create_license(
     allow_update: bool = False,
 ) -> int:
     """Add a license text to the depot, rejecting overwrites by default."""
-    return add_license(conn, code, name, text, allow_update=allow_update)
+    return add_license(conn, code, name, text, allow_update=allow_update, account_id=account_id)
 
 
 def get_licenses(conn: psycopg.Connection) -> list[dict]:

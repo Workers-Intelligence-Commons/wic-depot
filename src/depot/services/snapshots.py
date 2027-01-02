@@ -12,6 +12,7 @@ from ..domain.digest import LARGEST, digest_of
 from ..domain.errors import NotFound, Refused
 from ..domain.status import ADMITTED
 from ..repositories import snapshots as repo
+from ..repositories.accounts import account_exists
 from ..repositories.changes import record_change
 from ..repositories.lookups import get_about, kind_names, next_id, owner_id_by_name, owner_names, parse_entity_id
 
@@ -51,11 +52,14 @@ def _row_to_snapshot(row: tuple, owner_name: str, *, include_summary: bool = Tru
 
 def create_snapshot(
     conn: psycopg.Connection,
+    account_id: int,
     *,
     note: str | None = None,
     name: str | None = None,
 ) -> dict:
     """Create one immutable snapshot inside a REPEATABLE READ read phase."""
+    if not account_exists(conn, account_id):
+        raise NotFound(f"account {account_id} not found")
     about = get_about(conn)
     owner_name = about["name"]
 
@@ -147,6 +151,7 @@ def create_snapshot(
                     byte_count=total_bytes,
                     digest=digest,
                     summary=summary,
+                    account_id=account_id,
                 )
                 owner_id_by_str = {v: k for k, v in o_names.items()}
                 for part, oname, bound, bm in parts:

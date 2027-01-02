@@ -11,9 +11,11 @@ Writing to the depot requires a verified session cookie issued through OpenID Co
 Public tables, HTTP responses, snapshots, exports, and `follow` feeds expose only an opaque numeric `account_id`. Verified contacts live only in the instance-local private table `account_links`, and no HTTP route exposes that table. Operators look up who made a decision only from the command line. These commands perform that lookup:
 
 ```sh
-depot account contact <account_id>
-depot decision contact <decision_id>
+depot account contact <account_id> --by <your_account_id>
+depot decision contact <decision_id> --by <your_account_id>
 ```
+
+Each lookup is recorded in the private table `contact_lookups` with the account given to `--by`, before the contact is printed.
 
 ## Local development with Docker Compose
 

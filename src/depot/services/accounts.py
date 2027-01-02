@@ -91,18 +91,21 @@ def linked_providers(conn: psycopg.Connection, account_id: int) -> list[str]:
     return repo.fetch_linked_provider_names(conn, account_id)
 
 
-def lookup_account_contacts(conn: psycopg.Connection, account_id: int) -> list[dict]:
-    """CLI-only admin lookup returning verified private contacts linked to an account."""
-    if not repo.account_exists(conn, account_id):
-        raise LookupError(f"account {account_id} not found")
-    rows = repo.fetch_account_contacts(conn, account_id)
+def lookup_account_contacts(conn: psycopg.Connection, account_id: int, *, by: int) -> list[dict]:
+    """CLI-only admin lookup of an account's private contacts, recorded under the operator's account `by`."""
+    for wanted in (by, account_id):
+        if not repo.account_exists(conn, wanted):
+            raise LookupError(f"account {wanted} not found")
+    with conn.transaction():
+        repo.insert_contact_lookup(conn, by, account_id)
+        rows = repo.fetch_account_contacts(conn, account_id)
     return [
         {"provider": provider, "contact": contact, "verified_at": verified_at.isoformat()}
         for provider, contact, verified_at in rows
     ]
 
 
-def lookup_decision_contacts(conn: psycopg.Connection, owner_name: str, decision_num: int) -> dict:
+def lookup_decision_contacts(conn: psycopg.Connection, owner_name: str, decision_num: int, *, by: int) -> dict:
     """CLI-only admin lookup returning verified contacts behind a decision."""
     row = repo.fetch_decision_for_contact(conn, owner_name, decision_num)
     if row is None:
@@ -114,15 +117,15 @@ def lookup_decision_contacts(conn: psycopg.Connection, owner_name: str, decision
         "status": int(row[2]),
         "made_at": row[3].isoformat(),
         "reason": row[4],
-        "contacts": lookup_account_contacts(conn, account_id),
+        "contacts": lookup_account_contacts(conn, account_id, by=by),
     }
 
 
-def lookup_decision_contacts_by_id(conn: psycopg.Connection, decision_id: str) -> dict:
+def lookup_decision_contacts_by_id(conn: psycopg.Connection, decision_id: str, *, by: int) -> dict:
     """CLI-only admin lookup accepting a formatted decision id like 'depot-1'."""
     owner_id, dec_num = parse_entity_id(conn, decision_id)
     try:
         owner_name = owner_name_by_id(conn, owner_id)
     except NotFound as err:
         raise LookupError(str(err)) from err
-    return lookup_decision_contacts(conn, owner_name, dec_num)
+    return lookup_decision_contacts(conn, owner_name, dec_num, by=by)

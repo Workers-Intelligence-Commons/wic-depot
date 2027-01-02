@@ -133,6 +133,7 @@ def add_license(
     text: str,
     *,
     allow_update: bool = True,
+    account_id: int | None = None,
 ) -> int:
     clean_code = code.strip()
     if not clean_code or not name.strip() or not text.strip():
@@ -144,12 +145,13 @@ def add_license(
                 raise Refused(f"license {clean_code!r} already exists")
         row = conn.execute(
             """
-            INSERT INTO licenses (code, name, text)
-            VALUES (%s, %s, %s)
-            ON CONFLICT (code) DO UPDATE SET name = EXCLUDED.name, text = EXCLUDED.text
+            INSERT INTO licenses (code, name, text, account_id)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (code) DO UPDATE
+            SET name = EXCLUDED.name, text = EXCLUDED.text, account_id = EXCLUDED.account_id
             RETURNING id
             """,
-            (clean_code, name.strip(), text),
+            (clean_code, name.strip(), text, account_id),
         ).fetchone()
         return int(row[0])
 

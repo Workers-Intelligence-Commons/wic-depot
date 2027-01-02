@@ -7,6 +7,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 import httpx
+import pytest
 import yaml
 
 from depot.services.email_otp import EmailOtpAuthProvider
@@ -96,7 +97,7 @@ def test_v1_openapi_conformance_dos_limits_and_auth_privacy(pg_dsn, pg_pool, seg
             conn, segment_store, rt.dict_store, acct_id, [NewTextInput(text=conv_payload, kind="conversation", licenses=("CC0-1.0",))]
         )[0]
         decide_texts(conn, acct_id, "admitted", [t1, t2, c1], reason="approved")
-        snap = create_snapshot(conn, note="v1 check")
+        snap = create_snapshot(conn, acct_id, note="v1 check")
         build_sizes_cache(conn, segment_store, snap["id"])
         e1 = ask_erasure(
             conn,
@@ -580,7 +581,7 @@ def test_embedded_worker_runs_jobs_and_maintenance_inside_web_process(pg_dsn, pg
             conn, rt.store, rt.dict_store, aid, [NewTextInput(text="Embedded worker sample.", licenses=("CC0-1.0",))]
         )[0]
         decide_texts(conn, aid, "admitted", [t1], reason="ok")
-        snap = create_snapshot(conn, note="embedded")
+        snap = create_snapshot(conn, aid, note="embedded")
 
     with TestClient(create_app(rt)) as client:
         assert rt._embedded_worker is not None
@@ -634,3 +635,67 @@ def test_embedded_worker_runs_jobs_and_maintenance_inside_web_process(pg_dsn, pg
                 advisory_unlock(conn, MAINTENANCE_LOCK_KEY)
 
     assert rt._embedded_worker is None
+
+
+def test_licenses_snapshots_and_contact_lookups_name_the_responsible_account(
+    pg_dsn, pg_pool, tmp_path, monkeypatch, capsys
+):
+    from fastapi.testclient import TestClient
+
+    from depot.adapters import LocalSegmentStore
+    from depot.controllers.cli import entry
+
+    sent_codes: list[tuple[str, str]] = []
+    rt = _make_runtime(pg_dsn, LocalSegmentStore(tmp_path / "segments"), pg_pool, sent_codes=sent_codes)
+    with pg_pool.connection() as conn:
+        init_depot(conn, name="resp", maintainer="M", takedown_contact="t@example.test")
+
+    def sign_in(client, email: str) -> int:
+        assert client.post("/api/auth/otp/start", json={"email": email}).status_code == 200
+        code = sent_codes[-1][1]
+        assert client.post("/api/auth/otp/verify", json={"email": email, "code": code}).status_code == 200
+        return int(client.get("/api/auth/me").json()["account_id"])
+
+    license_body = {"code": "CC0-1.0", "name": "CC0 1.0", "text": "Full CC0 text."}
+    with TestClient(create_app(rt)) as client:
+        assert client.post("/api/licenses", json=license_body).status_code == 401
+        assert client.post("/api/snapshots", json={}).status_code == 401
+        contributor = sign_in(client, "contributor@example.test")
+        assert client.post("/api/licenses", json=license_body).status_code == 200
+        web_snapshot = client.post("/api/snapshots", json={"name": "from-web"})
+        assert web_snapshot.status_code == 201
+        client.cookies.clear()
+        operator = sign_in(client, "operator@example.test")
+    assert operator != contributor
+
+    monkeypatch.setenv("DEPOT_POSTGRES_DSN", pg_dsn)
+    monkeypatch.setenv("DEPOT_IDENTITY_SECRET", "cli-test-secret")
+    capsys.readouterr()
+
+    for command in (
+        ["snapshot", "new"],
+        ["account", "contact", str(contributor)],
+        ["decision", "contact", "resp-1"],
+    ):
+        with pytest.raises(SystemExit):
+            entry(command)
+        assert "--by" in capsys.readouterr().err
+    unknown = str(operator + 1000)
+    assert entry(["snapshot", "new", "--by", unknown]) == 2
+    assert entry(["account", "contact", str(contributor), "--by", unknown]) == 2
+    assert "contributor@example.test" not in capsys.readouterr().out
+
+    assert entry(["snapshot", "new", "--name", "from-cli", "--by", str(operator)]) == 0
+    capsys.readouterr()
+    assert entry(["account", "contact", str(contributor), "--by", str(operator)]) == 0
+    assert "contributor@example.test" in capsys.readouterr().out
+
+    with pg_pool.connection() as conn:
+        assert conn.execute("SELECT code, account_id FROM licenses").fetchall() == [("CC0-1.0", contributor)]
+        assert dict(conn.execute("SELECT name, account_id FROM snapshots").fetchall()) == {
+            "from-web": contributor,
+            "from-cli": operator,
+        }
+        assert conn.execute("SELECT account_id, looked_up_account_id FROM contact_lookups").fetchall() == [
+            (operator, contributor)
+        ]
