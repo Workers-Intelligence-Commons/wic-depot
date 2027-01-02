@@ -17,6 +17,8 @@ You are a real person with a verified login method that reaches you. You act in 
 
 When you are unsure, keep the item under review.
 
+A text reserved for testing meets the same rules as an admitted one: snapshots publish it, apart from the texts they are made with, so models are measured on it and never trained on it. Admitting it does not lift the reservation: put it back under review first.
+
 ## Admitting is human
 
 A program or an AI assistant may add data, search a depot, and build corpora. Only a human with a verified account may admit or refuse content.

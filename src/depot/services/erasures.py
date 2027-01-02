@@ -10,7 +10,7 @@ import psycopg
 from ..domain import erasure, ids, kinds, parts, policy
 from ..domain.errors import NotFound, Refused
 from ..domain.policy import combine_status
-from ..domain.status import ADMITTED, UNDER_REVIEW, status_to_int, status_to_str
+from ..domain.status import ADMITTED, RESERVED, UNDER_REVIEW, status_to_int, status_to_str
 from ..ports.segment_store import SegmentStore
 from ..repositories import catalog as catalog_repo
 from ..repositories import erasures as repo
@@ -337,6 +337,8 @@ def decide_erasure(
 ) -> dict:
     """Decide an erasure request; if admitted, logically cut/remove content and queue physical cleanup."""
     new_code = status_to_int(status_str)
+    if new_code == RESERVED:
+        raise Refused("an erasure is admitted or refused, never reserved for testing")
     if reason is not None and policy.starts_over(reason):
         raise Refused("reason must not begin with a reserved depot prefix")
     stored_reason = (

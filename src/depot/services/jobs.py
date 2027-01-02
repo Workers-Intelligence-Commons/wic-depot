@@ -11,7 +11,7 @@ from ..domain import ids, licenses, policy
 from ..domain.errors import NotFound, Refused
 from ..domain.lines import WARNING
 from ..domain.policy import combine_status
-from ..domain.status import ADMITTED, UNDER_REVIEW, status_to_int, status_to_str
+from ..domain.status import ADMITTED, RESERVED, UNDER_REVIEW, status_to_int, status_to_str
 from ..repositories import catalog as catalog_repo
 from ..repositories import jobs as repo
 from ..repositories.changes import record_change
@@ -144,7 +144,7 @@ def _validate_upfront(
         stored_reason = (
             policy.review_again(reason) if new_code == UNDER_REVIEW else (None if reason is None else str(reason).strip())
         )
-        if new_code == ADMITTED:
+        if new_code in (ADMITTED, RESERVED):  # both go into snapshots, which are published
             lic_code_by_id = catalog_repo.fetch_license_code_map(conn)
             o_names = owner_names(conn)
             for owner_id, bm in targets:
@@ -155,7 +155,7 @@ def _validate_upfront(
                         codes = [lic_code_by_id[int(lid)] for lid in lic_ids]
                         if not licenses.any_allowed(codes):
                             tid = ids.make(o_names[owner_id], int(t_num))
-                            raise Refused(f"cannot admit {tid}: no allowed license among {codes}")
+                            raise Refused(f"cannot decide {status_str} for {tid}: no allowed license among {codes}")
         return {"status_code": new_code, "reason": stored_reason}
 
     if action == "relicense":

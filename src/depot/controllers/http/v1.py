@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from depot.services import follow_feed as follow_svc
 from depot.services import public_read as pub
+from depot.services.snapshots import RESERVED_PART
 
 from ...runtime import DepotRuntime
 from .problems import SERVICE_VERSION, maybe_zstd_response, problem_response
@@ -117,6 +118,17 @@ def build_v1_router(runtime: DepotRuntime) -> APIRouter:
             with runtime.pool.connection() as conn:
                 page = pub.get_snapshot_listing_page(
                     conn, runtime.store, snapshot, after=body.after, limit=body.limit
+                )
+        except (TypeError, ValueError) as err:
+            return problem_response("invalid", str(err))
+        return maybe_zstd_response(request, json.dumps(page).encode("utf-8"), "application/json")
+
+    @router.post("/snapshots/{snapshot}/reserved-listing")
+    def snap_reserved_listing(request: Request, snapshot: str, body: _ListingBody):
+        try:
+            with runtime.pool.connection() as conn:
+                page = pub.get_snapshot_listing_page(
+                    conn, runtime.store, snapshot, after=body.after, limit=body.limit, part=RESERVED_PART
                 )
         except (TypeError, ValueError) as err:
             return problem_response("invalid", str(err))

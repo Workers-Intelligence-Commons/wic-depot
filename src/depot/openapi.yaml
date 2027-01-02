@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: wic-depot
-  version: 1.0.0
+  version: 1.1.0
   license: {name: AGPL-3.0-or-later, identifier: AGPL-3.0-or-later}
   description: |
     What other services ask of a depot: its snapshots, the texts they hold and the erasures carried out.
@@ -110,6 +110,41 @@ paths:
         The listing holds every text of the snapshot, without content, in an order the depot fixes: the same
         snapshot always gives the same listing. A long plain text comes as its pieces. A text an erasure removed
         whole is passed by.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                after:
+                  description: Where to go on from. Absent or null, from the start.
+                  oneOf: [{$ref: "#/components/schemas/Place"}, {type: "null"}]
+                limit: {type: integer, minimum: 1, maximum: 65536, default: 4096}
+      responses:
+        "200":
+          description: The entries
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [entries, after]
+                properties:
+                  entries: {type: array, items: {$ref: "#/components/schemas/Entry"}}
+                  after:
+                    description: Where the next page goes on from. Null once the listing ended.
+                    oneOf: [{$ref: "#/components/schemas/Place"}, {type: "null"}]
+        default: {$ref: "#/components/responses/Problem"}
+  /v1/snapshots/{snapshot}/reserved-listing:
+    parameters: [{$ref: "#/components/parameters/Snapshot"}]
+    post:
+      tags: [snapshots]
+      operationId: readReservedListing
+      summary: The next entries of the texts a snapshot holds reserved for testing
+      description: |
+        The texts reserved for testing when the snapshot was made, which it was not made with: the listing and every
+        other route of the snapshot leave them out. They come in the listing's order and form.
       requestBody:
         required: true
         content:
@@ -583,11 +618,11 @@ components:
         made_at: {type: string}
         origin: {type: [object, "null"], additionalProperties: true, description: How it was made}
         note: {type: [string, "null"]}
-        texts: {type: integer}
+        texts: {type: integer, description: The texts it is made with, without those reserved for testing}
         characters: {type: integer}
         bytes: {type: integer}
-        digest: {type: string, description: The SHA-256 of what it holds}
-        summary: {type: object, additionalProperties: true, description: "Texts, characters and bytes by kind, tag and license, and texts by owner"}
+        digest: {type: string, description: The SHA-256 of what it holds, the texts reserved for testing included}
+        summary: {type: object, additionalProperties: true, description: "Texts, characters and bytes by kind, tag and license, and texts by owner. `reserved`, when it holds any, gives the texts, characters and bytes reserved for testing"}
     Place:
       type: array
       description: "The place of an entry in the listing: its `key`, `owner`, `number`, then its `piece`, -1 for a whole text"

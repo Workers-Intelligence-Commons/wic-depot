@@ -28,7 +28,7 @@ def fetch_lookup_maps(conn: psycopg.Connection) -> tuple[dict[int, str], dict[in
     return tag_names, lic_codes
 
 
-def iter_admitted_texts(conn: psycopg.Connection, admitted_code: int):
+def iter_texts_of_status(conn: psycopg.Connection, status_code: int):
     return conn.execute(
         """
         SELECT owner_id, text_num, kind_id, content_length, content_bytes, tags, licenses
@@ -36,7 +36,7 @@ def iter_admitted_texts(conn: psycopg.Connection, admitted_code: int):
         WHERE status = %s
         ORDER BY owner_id, text_num
         """,
-        (admitted_code,),
+        (status_code,),
     )
 
 

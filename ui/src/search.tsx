@@ -79,7 +79,7 @@ export function SearchView({ authenticated, onJobCreated }: Props) {
     setDetail(res.data);
   }
 
-  async function queueMassDecision(status: "admitted" | "refused") {
+  async function queueMassDecision(status: "admitted" | "refused" | "reserved for testing") {
     const ids = Object.entries(selected).filter(([, checked]) => checked).map(([id]) => id);
     if (ids.length === 0) {
       setError("Select at least one text first.");
@@ -112,7 +112,7 @@ export function SearchView({ authenticated, onJobCreated }: Props) {
           <div className="v2-field">
             <span>Status</span>
             <div className="v2-inline">
-              {(["under review", "admitted", "refused"] as const).map((s) => (
+              {(["under review", "admitted", "refused", "reserved for testing"] as const).map((s) => (
                 <label key={s} className="v2-check">
                   <input type="checkbox" checked={statuses.includes(s)} onChange={() => toggleStatus(s)} />
                   <span>{s}</span>
@@ -161,6 +161,9 @@ export function SearchView({ authenticated, onJobCreated }: Props) {
               </button>
               <button type="button" className="v2-btn" onClick={() => void queueMassDecision("refused")}>
                 Refuse selected
+              </button>
+              <button type="button" className="v2-btn" onClick={() => void queueMassDecision("reserved for testing")}>
+                Reserve selected for testing
               </button>
             </>
           )}

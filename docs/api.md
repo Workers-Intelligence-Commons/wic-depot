@@ -14,6 +14,7 @@ The server compresses responses of at least 256 bytes with `zstd` when `Accept-E
 - `GET /v1/snapshots` lists snapshots newest first, filtered optionally by `owner`, `name`, and `limit` (1 to 1000).
 - `GET /v1/snapshots/{snapshot}` returns one snapshot with its `wpt-snapshot-1` SHA-256 `digest` and `summary`.
 - `POST /v1/snapshots/{snapshot}/listing` returns `{entries, after}` ordered by `(export_key, owner, number, piece)`. Plain texts longer than 1,048,576 characters split into pieces named `<id>#<piece>`. Removed texts are skipped.
+- `POST /v1/snapshots/{snapshot}/reserved-listing` returns, in the same form, the texts reserved for testing that the snapshot holds apart. No other route of a snapshot gives them, and its `texts`, `characters` and `bytes` leave them out.
 - `GET /v1/snapshots/{snapshot}/listing-size` returns `{entries, long_texts, pieces, piece_characters}`.
 - `GET /v1/snapshots/{snapshot}/sample?points=N` returns up to `N` whole texts spread across the listing.
 - `POST /v1/snapshots/{snapshot}/texts` maps requested IDs to `{revision, kind, tags, bytes}` at the snapshot bound. It omits erased texts.

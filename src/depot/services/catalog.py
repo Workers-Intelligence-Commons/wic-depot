@@ -11,7 +11,7 @@ import psycopg
 from ..domain import erasure, ids, kinds, licenses, parts, policy, quotes
 from ..domain.errors import NotFound, Refused
 from ..domain.policy import combine_status
-from ..domain.status import ADMITTED, UNDER_REVIEW, status_to_int, status_to_str
+from ..domain.status import ADMITTED, RESERVED, UNDER_REVIEW, status_to_int, status_to_str
 from ..ports.segment_store import SegmentStore
 from ..repositories import catalog as repo
 from ..repositories import erasures as erasures_repo
@@ -335,7 +335,7 @@ def decide_texts(
     *,
     reason: str | None = None,
 ) -> str:
-    """Apply one decision (admitted, refused, or back-to-review) to the named texts."""
+    """Apply one decision (admitted, refused, reserved for testing, or back-to-review) to the named texts."""
     new_code = status_to_int(status_str)
     if reason is not None and policy.starts_over(reason):
         raise Refused("reason must not begin with a reserved depot prefix")
@@ -351,14 +351,14 @@ def decide_texts(
         if not rows:
             raise Refused("no matching texts to decide")
 
-        if new_code == ADMITTED:
+        if new_code in (ADMITTED, RESERVED):  # both go into snapshots, which are published
             lic_code_by_id = repo.fetch_license_code_map(cur)
             for r in rows:
                 codes = [lic_code_by_id[int(lid)] for lid in r[9]]
                 if not licenses.any_allowed(codes):
                     o_map = owner_names(cur)
                     tid = ids.make(o_map[int(r[0])], int(r[1]))
-                    raise Refused(f"cannot admit {tid}: no allowed license among {codes}")
+                    raise Refused(f"cannot decide {status_str} for {tid}: no allowed license among {codes}")
 
         owner_id = owner_id_by_name(cur, owner_name)
         change_id = record_change(cur, "decide")

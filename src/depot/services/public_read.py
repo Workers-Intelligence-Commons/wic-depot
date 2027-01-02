@@ -18,7 +18,7 @@ from ..repositories import snapshot_freeze as snapshot_freeze_repo
 from ..repositories.lookups import get_about, kind_names, owner_names, parse_entity_id
 from ..repositories.segment_reader import ContentReader
 from .snapshot_freeze import SnapshotFreezeInProgress, _read_parquet_rows, read_frozen_manifest
-from .snapshots import get_snapshot, get_snapshot_sets, list_snapshots, resolve_texts_at_bound
+from .snapshots import TRAINED, get_snapshot, get_snapshot_sets, list_snapshots, resolve_texts_at_bound
 
 
 
@@ -83,6 +83,14 @@ def get_public_snapshot(conn: psycopg.Connection, snapshot_id: str) -> dict:
     return format_snapshot(get_snapshot(conn, snapshot_id))
 
 
+def _frozen(conn: psycopg.Connection, store: SegmentStore, snapshot_id: str) -> dict | None:
+    """The manifest of a snapshot's ready frozen archive, or None."""
+    try:
+        return read_frozen_manifest(conn, store, snapshot_id)
+    except (NotFound, SnapshotFreezeInProgress):
+        return None
+
+
 def _entries_for_item(
     *,
     owner_name: str,
@@ -143,19 +151,17 @@ def _iter_snapshot_listing_entries(
     snapshot_id: str,
     *,
     min_export_key: int | None = None,
+    part: int = TRAINED,
 ):
-    """Yield export_key-ordered listing entries from frozen Parquet shards or PostgreSQL.
+    """Yield export_key-ordered listing entries of one part from frozen Parquet shards, which hold only the texts
+    a snapshot is made with, or PostgreSQL.
 
     Never writes monolithic caches/listings JSON blobs to SegmentStore so erased metadata
     and stale partial-cut sizes can never linger on disk.
     """
     removed_ids = erasures_repo.list_admitted_removed_ids(conn)
 
-    frozen_manifest = None
-    try:
-        frozen_manifest = read_frozen_manifest(conn, store, snapshot_id)
-    except (NotFound, SnapshotFreezeInProgress):
-        frozen_manifest = None
+    frozen_manifest = _frozen(conn, store, snapshot_id) if part == TRAINED else None
 
     if frozen_manifest is not None:
         # Pieces of long plain texts have their own export_key, which may differ from the
@@ -191,7 +197,7 @@ def _iter_snapshot_listing_entries(
                     yield e, 0, 0
             return
 
-    sets = get_snapshot_sets(conn, snapshot_id)
+    sets = get_snapshot_sets(conn, snapshot_id, part)
     o_id_by_name = {v: k for k, v in owner_names(conn).items()}
     entries: list[dict] = []
     seen: set[tuple[str, int]] = set()
@@ -250,12 +256,13 @@ def load_snapshot_entries(
     conn: psycopg.Connection,
     store: SegmentStore,
     snapshot_id: str,
+    part: int = TRAINED,
 ) -> tuple[list[dict], int, int]:
     """Compute fresh export_key-sorted listing entries without storing a monolithic JSON cache."""
     entries: list[dict] = []
     long_seen: set[str] = set()
     total_pieces = 0
-    for entry, _is_long, _p_cnt in _iter_snapshot_listing_entries(conn, store, snapshot_id):
+    for entry, _is_long, _p_cnt in _iter_snapshot_listing_entries(conn, store, snapshot_id, part=part):
         entries.append(entry)
         if entry["piece"] is not None:
             total_pieces += 1
@@ -281,8 +288,9 @@ def get_snapshot_listing_page(
     *,
     after: Sequence | None = None,
     limit: int = 4096,
+    part: int = TRAINED,
 ) -> dict:
-    """Return one cursor-paginated page of snapshot listing entries.
+    """Return one cursor-paginated page of the listing entries of one part of a snapshot.
 
     When a ready frozen Parquet archive has no long plain texts (so shard export_key ranges
     are strictly monotonic across every listing entry), prune earlier shards and stop
@@ -295,11 +303,7 @@ def get_snapshot_listing_page(
         after_key = _place_key(after)
 
     removed_ids = erasures_repo.list_admitted_removed_ids(conn)
-    frozen_manifest = None
-    try:
-        frozen_manifest = read_frozen_manifest(conn, store, snapshot_id)
-    except (NotFound, SnapshotFreezeInProgress):
-        frozen_manifest = None
+    frozen_manifest = _frozen(conn, store, snapshot_id) if part == TRAINED else None
 
     if frozen_manifest is not None and not frozen_manifest.get("has_long_plain", True):
         page: list[dict] = []
@@ -334,7 +338,7 @@ def get_snapshot_listing_page(
         next_after = _place_of(page[-1]) if has_more and page else None
         return {"entries": page, "after": next_after}
 
-    entries, _, _ = load_snapshot_entries(conn, store, snapshot_id)
+    entries, _, _ = load_snapshot_entries(conn, store, snapshot_id, part)
     if after_key is not None:
         entries = [e for e in entries if _place_key(_place_of(e)) > after_key]
     page = entries[:limit]

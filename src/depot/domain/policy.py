@@ -4,16 +4,20 @@ Only the decisions from the latest start over on count. A text starts over
 when its licenses change, when its content changes, and when a person puts
 it back under review: each is recorded as a decision 'under review' whose
 reason has one fixed form (license_change, content_change, review_again).
-Of the decisions that count, a text or an erasure is admitted when at least
-one admits it and none refuses it. It is refused when one refuses it, and
-under review while none admits or refuses it.
+Of the decisions that count, a text or an erasure is refused when one
+refuses it. Otherwise a text is reserved for testing when one reserves it,
+even when another admits it: only putting it back under review sends it to
+training. Otherwise it is admitted when one admits it, and under review while
+none decides it. An erasure is never reserved.
 """
 
 from .status import (
     ADMITTED as INT_ADMITTED,
     REFUSED as INT_REFUSED,
+    RESERVED as INT_RESERVED,
     STR_ADMITTED as ADMITTED,
     STR_REFUSED as REFUSED,
+    STR_RESERVED as RESERVED,
     STR_UNDER_REVIEW as UNDER_REVIEW,
     UNDER_REVIEW as INT_UNDER_REVIEW,
 )
@@ -77,13 +81,16 @@ def counted(decisions: list[dict]) -> list[dict]:
 def admitted(decisions: list[dict]) -> bool:
     """Whether ordered decisions admit what they decide."""
     statuses = [one["status"] for one in counted(decisions)]
-    return ADMITTED in statuses and REFUSED not in statuses
+    return ADMITTED in statuses and REFUSED not in statuses and RESERVED not in statuses
 
 
 def status(decisions: list[dict]) -> str:
     """Combined status string for ordered decisions."""
     statuses = [one["status"] for one in counted(decisions)]
-    return REFUSED if REFUSED in statuses else ADMITTED if ADMITTED in statuses else UNDER_REVIEW
+    for first in (REFUSED, RESERVED, ADMITTED):
+        if first in statuses:
+            return first
+    return UNDER_REVIEW
 
 
 def combine_status(old_status: int, new_status: int, reason: str | None) -> int:
@@ -92,6 +99,8 @@ def combine_status(old_status: int, new_status: int, reason: str | None) -> int:
         return INT_UNDER_REVIEW
     if new_status == INT_REFUSED:
         return INT_REFUSED
+    if new_status == INT_RESERVED:
+        return INT_REFUSED if old_status == INT_REFUSED else INT_RESERVED
     if new_status == INT_ADMITTED:
-        return INT_REFUSED if old_status == INT_REFUSED else INT_ADMITTED
+        return old_status if old_status in (INT_REFUSED, INT_RESERVED) else INT_ADMITTED
     return old_status

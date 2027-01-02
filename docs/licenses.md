@@ -452,7 +452,8 @@ when it is:
 ## Who decides
 
 People decide. Every decision is a row of the depot's `decisions` table,
-with one of three statuses (`under review`, `admitted` or `refused`), the
+with one of four statuses (`under review`, `admitted`, `refused` or
+`reserved for testing`), the
 time it was made, and the decider's declaration: their legal name, their
 contact email, and their confirmation, with a clearly worded button, a
 deciding key whose legend shows the confirmation, or `--accept`, that they

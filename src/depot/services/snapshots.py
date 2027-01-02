@@ -10,13 +10,15 @@ from pyroaring import BitMap, FrozenBitMap
 from ..domain import ids
 from ..domain.digest import LARGEST, digest_of
 from ..domain.errors import NotFound, Refused
-from ..domain.status import ADMITTED
+from ..domain.status import ADMITTED, RESERVED
 from ..repositories import snapshots as repo
 from ..repositories.accounts import account_exists
 from ..repositories.changes import record_change
 from ..repositories.lookups import get_about, kind_names, next_id, owner_id_by_name, owner_names, parse_entity_id
 
 NAMED_FORMAT = "%Y-%m-%dT%H-%M-%SZ"
+# A snapshot's texts in two parts: those it is made with, and those reserved for testing it holds apart.
+TRAINED, RESERVED_PART = 0, 1
 
 
 def _add_triplet(bucket: dict[str, list[int]], key: str, char_len: int, byte_len: int) -> None:
@@ -71,6 +73,8 @@ def create_snapshot(
         tag_names, lic_codes = repo.fetch_lookup_maps(conn)
 
         sets_by_owner: dict[int, BitMap] = {}
+        reserved_by_owner: dict[int, BitMap] = {}
+        reserved_sum = [0, 0, 0]
         kinds_sum: dict[str, list[int]] = {}
         tags_sum: dict[str, list[int]] = {}
         plain_tagsets_sum: dict[str, list[int]] = {}
@@ -79,7 +83,16 @@ def create_snapshot(
         total_chars = 0
         total_bytes = 0
 
-        for o_id, t_num, k_id, c_len, c_bytes, tag_ids, lic_ids in repo.iter_admitted_texts(conn, ADMITTED):
+        for o_id, t_num, _k, c_len, c_bytes, _t, _l in repo.iter_texts_of_status(conn, RESERVED):
+            num = int(t_num)
+            if num > LARGEST:
+                raise Refused(f"text {o_names[int(o_id)]}-{num} exceeds {LARGEST}, which snapshots cannot hold")
+            reserved_by_owner.setdefault(int(o_id), BitMap()).add(num)
+            reserved_sum[0] += 1
+            reserved_sum[1] += int(c_len)
+            reserved_sum[2] += int(c_bytes)
+
+        for o_id, t_num, k_id, c_len, c_bytes, tag_ids, lic_ids in repo.iter_texts_of_status(conn, ADMITTED):
             owner_id = int(o_id)
             num = int(t_num)
             if num > LARGEST:
@@ -103,12 +116,13 @@ def create_snapshot(
 
     parts: list[tuple[int, str, int, BitMap]] = []
     owners_sum: dict[str, int] = {}
-    for owner_id in sorted(sets_by_owner, key=lambda oid: o_names[oid].encode()):
-        bm = sets_by_owner[owner_id]
-        bm.run_optimize()
-        oname = o_names[owner_id]
-        parts.append((0, oname, at_change_id, bm))
-        owners_sum[oname] = len(bm)
+    for part, by_owner in ((TRAINED, sets_by_owner), (RESERVED_PART, reserved_by_owner)):
+        for owner_id in sorted(by_owner, key=lambda oid: o_names[oid].encode()):
+            bm = by_owner[owner_id]
+            bm.run_optimize()
+            parts.append((part, o_names[owner_id], at_change_id, bm))
+            if part == TRAINED:
+                owners_sum[o_names[owner_id]] = len(bm)
 
     digest = digest_of(parts, at_change_id)
     summary = {
@@ -119,6 +133,8 @@ def create_snapshot(
         "licenses": dict(sorted(licenses_sum.items())),
         "owners": owners_sum,
     }
+    if reserved_sum[0]:
+        summary["reserved"] = reserved_sum
 
     while True:
         made = datetime.now(UTC)
@@ -177,15 +193,16 @@ def list_snapshots(conn) -> list[dict]:
     return [_row_to_snapshot(r[:13], o_names[int(r[13])], include_summary=False) for r in repo.fetch_all_snapshot_rows(conn)]
 
 
-def get_snapshot_sets(conn, snapshot_id: str) -> list[tuple[int, str, int, FrozenBitMap]]:
-    """Return verified (part, owner_name, bound_change_id, FrozenBitMap) sets for snapshot_id."""
+def get_snapshot_sets(conn, snapshot_id: str, part: int = TRAINED) -> list[tuple[int, str, int, FrozenBitMap]]:
+    """Return verified (part, owner_name, bound_change_id, FrozenBitMap) sets of one part of snapshot_id: by default
+    the texts it is made with, never those reserved for testing."""
     snap = get_snapshot(conn, snapshot_id)
     o_names = owner_names(conn)
     parts = [(p, o_names[oid], b, bm) for p, oid, b, bm in repo.fetch_snapshot_set_rows(conn, snap["pk"])]
     parts.sort(key=lambda item: (item[0], item[1].encode()))
     if digest_of(parts, snap["at_change_id"]) != snap["digest"]:
         raise Refused(f"snapshot {snapshot_id} sets do not match its digest")
-    return parts
+    return [one for one in parts if one[0] == part]
 
 
 def resolve_texts_at_bound(
